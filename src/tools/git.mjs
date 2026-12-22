@@ -53,7 +53,7 @@ function splitMessage(message) {
 }
 
 export function gitTools(ctx) {
-  const { gh, policy, verifyCommits, target, resolve } = ctx;
+  const { gh, policy, verifyCommits, protectDefaultBranch, allowForcePush, target, resolve } = ctx;
   const refPath = (base, branch) => `${base}/git/refs/heads/${filePath(branch)}`;
 
   // The SHA at the tip of a branch, or null when there is no such branch.
@@ -70,6 +70,16 @@ export function gitTools(ctx) {
 
   function guard(branch, what) {
     if (policy.isProtected(branch)) throw new ToolError(`${branch} is a protected branch on this server: ${what} is not allowed. The owner sets PROTECTED_BRANCHES.`);
+  }
+
+  async function guardWriteBranch(base, branch, what, signal) {
+    guard(branch, what);
+    if (protectDefaultBranch) {
+      const info = await gh.get(base, { signal });
+      if (info.default_branch === branch) {
+        throw new ToolError(`${branch} is the default branch of the repository: ${what} is not allowed. Create a feature branch and open a pull request instead.`);
+      }
+    }
   }
 
   async function commitWithGraphql({ owner, repo, branch, message, files, tip, note, signal }) {
@@ -290,6 +300,7 @@ export function gitTools(ctx) {
       const expected = str(args, "expected_head_sha", { max: 40 });
       const createFrom = str(args, "create_from", { max: 250 });
       const files = parseFiles(args.files);
+      await guardWriteBranch(base, branch, "a direct commit", signal);
       return writeCommit({ base, owner, repo, branch, message, files, createFrom, expected, signal });
     },
   });
@@ -332,11 +343,11 @@ export function gitTools(ctx) {
     async run(args, { signal }) {
       const { base, owner, repo } = target(args);
       const branch = branchName(args, "branch");
-      guard(branch, "a direct patch");
       const message = str(args, "message", { required: true, max: 20_000 });
       const expected = str(args, "expected_head_sha", { max: 40 });
       const createFrom = str(args, "create_from", { max: 250 });
       const patches = parsePatches(args.patches);
+      await guardWriteBranch(base, branch, "a direct patch", signal);
 
       let tip = await head(base, branch, signal);
       if (tip?.empty) throw new ToolError("The repository is empty: there are no existing files to patch.");
@@ -408,7 +419,10 @@ export function gitTools(ctx) {
     async run(args, { signal }) {
       const { base } = target(args);
       const branch = branchName(args, "branch");
-      guard(branch, "a force update");
+      if (!allowForcePush) {
+        throw new ToolError("Force updates (reset_branch) are disabled on this server. The owner sets ALLOW_FORCE_PUSH=1 to allow them.");
+      }
+      await guardWriteBranch(base, branch, "a force update", signal);
       const before = await head(base, branch, signal);
       if (!before || before.empty) throw new ToolError(`No branch ${branch}.`);
       const to = str(args, "to", { required: true, max: 250 });

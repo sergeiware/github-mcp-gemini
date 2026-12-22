@@ -87,6 +87,8 @@ export function loadConfig(env = process.env) {
     oauthFile: path.join(dataDir, "oauth.json"),
     repos: env.REPOS ? csv(env.REPOS) : ["*"],
     protectedBranches: csv(env.PROTECTED_BRANCHES),
+    protectDefaultBranch: env.ALLOW_DEFAULT_BRANCH_WRITES === undefined ? true : !flag(env.ALLOW_DEFAULT_BRANCH_WRITES),
+    allowForcePush: flag(env.ALLOW_FORCE_PUSH),
     readOnly: flag(env.READ_ONLY),
     adminTools: flag(env.ADMIN_TOOLS),
     verifyCommits,

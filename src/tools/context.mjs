@@ -3,7 +3,7 @@
 import { seg, filePath } from "../github.mjs";
 import { str } from "./common.mjs";
 
-export function toolContext({ gh, policy, verifyCommits = false }) {
+export function toolContext({ gh, policy, verifyCommits = false, protectDefaultBranch = false, allowForcePush = true }) {
   const repoPath = (owner, repo) => `/repos/${seg(owner)}/${seg(repo)}`;
 
   // Checks owner and repo against the policy, and gives the API path.
@@ -22,5 +22,5 @@ export function toolContext({ gh, policy, verifyCommits = false }) {
     return { sha: c.sha, tree: c.commit.tree.sha, ref: name };
   }
 
-  return { gh, policy, verifyCommits, repoPath, target, resolve };
+  return { gh, policy, verifyCommits, protectDefaultBranch, allowForcePush, repoPath, target, resolve };
 }

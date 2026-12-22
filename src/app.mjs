@@ -42,7 +42,13 @@ export function createApp({ config, fetch = globalThis.fetch }) {
       })
     : createGitHub({ token: config.githubToken, apiUrl: config.githubApiUrl, fetch, userAgent });
   const policy = createPolicy({ repos: config.repos, protectedBranches: config.protectedBranches });
-  const ctx = toolContext({ gh, policy, verifyCommits: Boolean(config.verifyCommits) });
+  const ctx = toolContext({
+    gh,
+    policy,
+    verifyCommits: Boolean(config.verifyCommits),
+    protectDefaultBranch: Boolean(config.protectDefaultBranch),
+    allowForcePush: config.allowForcePush !== false,
+  });
   const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...adminTools(ctx)];
   // Settings tools need ADMIN_TOOLS on, and READ_ONLY removes every write.
   const tools = all.filter((t) => (!t.admin || config.adminTools) && (!t.write || !config.readOnly));

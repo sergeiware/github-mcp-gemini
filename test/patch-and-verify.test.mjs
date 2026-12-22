@@ -320,3 +320,69 @@ test("patch_files refuses direct patches to protected branches", async () => {
   assert.match(res.content[0].text, /protected branch/i);
   assert.equal(gh.calls.length, 0);
 });
+
+test("safety guards refuse default-branch writes, force pushes, default-branch deletes, and PR-less merges", async () => {
+  const { server } = createApp({
+    config: {
+      githubToken: ["tok", "test"].join("-"),
+      githubApiUrl: "https://api.github.test",
+      repos: ["octo/app"],
+      protectedBranches: ["main"],
+      protectDefaultBranch: true,
+      allowForcePush: false,
+    },
+    fetch: async (url) => {
+      if (String(url).endsWith("/repos/octo/app")) {
+        return new Response(JSON.stringify({ default_branch: "trunk" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ message: "unexpected" }), { status: 500 });
+    },
+  });
+
+  const c1 = await call(server, "commit_files", {
+    owner: "octo",
+    repo: "app",
+    branch: "trunk",
+    message: "direct",
+    files: [{ path: "README.md", content: "hi" }],
+  });
+  assert.equal(c1.isError, true);
+  assert.match(c1.content[0].text, /default branch/i);
+
+  const p1 = await call(server, "patch_files", {
+    owner: "octo",
+    repo: "app",
+    branch: "trunk",
+    message: "direct",
+    patches: [{ path: "README.md", find: "a", replace: "b" }],
+  });
+  assert.equal(p1.isError, true);
+  assert.match(p1.content[0].text, /default branch/i);
+
+  const f1 = await call(server, "reset_branch", {
+    owner: "octo",
+    repo: "app",
+    branch: "feature/x",
+    to: "a".repeat(40),
+  });
+  assert.equal(f1.isError, true);
+  assert.match(f1.content[0].text, /Force updates.*disabled/i);
+
+  const d1 = await call(server, "delete_branch", {
+    owner: "octo",
+    repo: "app",
+    branch: "trunk",
+  });
+  assert.equal(d1.isError, true);
+  assert.match(d1.content[0].text, /default branch/i);
+
+  const m1 = await call(server, "merge_pull_request", {
+    owner: "octo",
+    repo: "app",
+  });
+  assert.equal(m1.isError, true);
+  assert.match(m1.content[0].text, /"number" is required/i);
+});
