@@ -1,0 +1,127 @@
+# Setup Guide
+
+This guide walks through configuring `github-mcp-gemini`, exposing it over HTTPS, connecting it to the Gemini app as **GitHub**, and setting every tool to **Allow** so write actions work.
+
+## 1. Prerequisites
+
+- Node.js 22 or newer (`node --version`).
+- A public HTTPS URL that routes to the server (for example a Cloudflare Tunnel, reverse proxy, or Vercel deployment).
+- GitHub credentials for the repositories you want Gemini to access:
+  - **Recommended: GitHub App** (per-repository installation scope, automatic GitHub-verified commits via GraphQL `createCommitOnBranch`, short-lived 1-hour installation tokens).
+  - **Alternative: Fine-grained personal access token** (scoped to selected repositories; set `VERIFY_COMMITS=1` to use GraphQL `createCommitOnBranch`).
+
+## 2. Create GitHub credentials
+
+### Option A: Private GitHub App (recommended)
+
+1. Open GitHub Settings -> Developer settings -> GitHub Apps -> **New GitHub App**.
+2. Set a name and homepage URL (any URL you own), and uncheck **Active** under Webhook.
+3. Grant Repository permissions:
+   - **Contents**: Read and write
+   - **Pull requests**: Read and write
+   - **Issues**: Read and write
+   - **Metadata**: Read-only
+4. Under **Where can this GitHub App be installed?**, choose **Only on this account**, then create the app.
+5. Note the **App ID** and generate a private key (`.pem` file).
+6. Click **Install App**, select **Only select repositories**, pick the repositories Gemini should reach, and note the numeric **Installation ID** from the URL (`.../installations/<id>`).
+7. Save the private key with mode `600`:
+
+```bash
+mkdir -p ~/.github-mcp-gemini && chmod 700 ~/.github-mcp-gemini
+mv ~/Downloads/*.private-key.pem ~/.github-mcp-gemini/github-app.pem
+chmod 600 ~/.github-mcp-gemini/github-app.pem
+```
+
+### Option B: Fine-grained PAT
+
+1. Open GitHub Settings -> Developer settings -> Personal access tokens -> **Fine-grained tokens** -> **Generate new token**.
+2. Restrict **Repository access** to **Only select repositories**.
+3. Grant **Contents** (Read and write), **Pull requests** (Read and write), **Issues** (Read and write), and **Metadata** (Read-only).
+4. Save the token with mode `600`:
+
+```bash
+mkdir -p ~/.github-mcp-gemini && chmod 700 ~/.github-mcp-gemini
+printf '%s\n' '<your-token>' > ~/.github-mcp-gemini/github.token
+chmod 600 ~/.github-mcp-gemini/github.token
+```
+
+## 3. Configure and start the server
+
+Run the interactive setup script to generate `~/.github-mcp-gemini/env` and an approval secret with safe file permissions:
+
+```bash
+./scripts/setup.sh
+```
+
+Or configure the environment file manually (`~/.github-mcp-gemini/env`, mode `600`):
+
+```bash
+PUBLIC_URL=https://your-host.example/mcp
+HOST=127.0.0.1
+PORT=7814
+DATA_DIR=~/.github-mcp-gemini
+
+# Option A: GitHub App (VERIFY_COMMITS defaults to 1)
+GITHUB_APP_ID=123456
+GITHUB_APP_INSTALLATION_ID=78901234
+GITHUB_APP_PRIVATE_KEY_FILE=~/.github-mcp-gemini/github-app.pem
+
+# Option B: Fine-grained PAT (uncomment instead of App vars above)
+# GITHUB_TOKEN_FILE=~/.github-mcp-gemini/github.token
+# VERIFY_COMMITS=1
+
+# Per-repository allowlist and protected branches
+REPOS=your-org/repo-a,your-org/repo-b
+PROTECTED_BRANCHES=main,master,release/*
+```
+
+Start the server:
+
+```bash
+set -a && source ~/.github-mcp-gemini/env && set +a
+npm start
+```
+
+Verify the OAuth discovery endpoint responds over HTTPS:
+
+```bash
+curl -fsS "https://your-host.example/.well-known/oauth-protected-resource"
+```
+
+## 4. Connect in the Gemini app
+
+1. Open [gemini.google.com](https://gemini.google.com).
+2. Open **Settings** -> **Personalize** -> **Connectors**.
+3. Scroll to the custom connectors section and click **Add a custom app** (or **Add connector**).
+4. Enter:
+   - **Name**: `GitHub`
+   - **Server URL**: your `PUBLIC_URL` (for example `https://your-host.example/mcp`)
+   - Leave OAuth client ID and client secret blank (the server supports OAuth 2.1 dynamic client registration).
+5. Complete the OAuth redirect: paste the approval secret from `~/.github-mcp-gemini/approval.secret` and click **Approve**.
+
+## 5. Set every tool to Allow (required for writes)
+
+Gemini defaults custom connector tools to ask or block writes until you allow them in connector settings. You must repeat this step any time you remove and re-add the connector.
+
+### Manual steps
+
+1. In [gemini.google.com](https://gemini.google.com), open **Settings** -> **Personalize** -> **Connectors**.
+2. Scroll to the custom connectors section and open **GitHub**.
+3. At the top of the tool permissions list, select **Allow** so every tool is set to Allow.
+
+### Automated script (Chrome with remote debugging)
+
+If you run Chrome with `--remote-debugging-port=9222` and are signed into Gemini:
+
+```bash
+node scripts/gemini-allow-tools.mjs --connector "GitHub" --cdp-url "http://127.0.0.1:9222"
+```
+
+Pass `--dry-run` first to inspect the connector page without clicking.
+
+## 6. Verify with a real write test
+
+1. Start a new chat in Gemini and mention `@GitHub`.
+2. Ask Gemini to create a branch on a test repository, apply a targeted edit with `patch_files`, and open a pull request with `create_or_update_pull_request`.
+3. Open the resulting pull request on GitHub and confirm the commit shows the **Verified** badge.
+4. Only after the new **GitHub** connector passes a real write test, remove any older GitHub connector from Gemini settings.

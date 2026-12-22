@@ -3,7 +3,6 @@
   "version": "0.2.0",
   "description": "A zero-dependency remote MCP server that gives the Gemini app (gemini.google.com) hardened read and write access to GitHub, with verified commits and surgical file patching.",
   "type": "module",
-  "private": true,
   "bin": {
     "github-mcp-gemini": "bin/github-mcp.mjs",
     "github-mcp": "bin/github-mcp.mjs"
