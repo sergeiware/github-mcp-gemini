@@ -332,6 +332,7 @@ export function gitTools(ctx) {
     async run(args, { signal }) {
       const { base, owner, repo } = target(args);
       const branch = branchName(args, "branch");
+      guard(branch, "a direct patch");
       const message = str(args, "message", { required: true, max: 20_000 });
       const expected = str(args, "expected_head_sha", { max: 40 });
       const createFrom = str(args, "create_from", { max: 250 });

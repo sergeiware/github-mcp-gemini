@@ -302,3 +302,21 @@ test("GitHub App JWT signing, installation token caching, and loadConfig validat
   );
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("patch_files refuses direct patches to protected branches", async () => {
+  const gh = fakeGitHub({});
+  const { server } = createApp({
+    config: config({ protectedBranches: ["main", "master"], verifyCommits: true }),
+    fetch: gh.fetch,
+  });
+  const res = await call(server, "patch_files", {
+    owner: "acme",
+    repo: "app",
+    branch: "main",
+    message: "direct edit",
+    patches: [{ path: "README.md", find: "old", replace: "new" }],
+  });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /protected branch/i);
+  assert.equal(gh.calls.length, 0);
+});
