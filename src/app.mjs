@@ -50,6 +50,8 @@ export function createApp({ config, fetch = globalThis.fetch }) {
     verifyCommits: Boolean(config.verifyCommits),
     protectDefaultBranch: Boolean(config.protectDefaultBranch),
     allowForcePush: config.allowForcePush !== false,
+    docsOnlyDefaultBranchRepos: config.docsOnlyDefaultBranchRepos || [],
+    docsOnlyMergeLabel: config.docsOnlyMergeLabel || "needs-harness-review",
   });
   const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...adminTools(ctx)];
   // Settings tools need ADMIN_TOOLS on, and READ_ONLY removes every write.
