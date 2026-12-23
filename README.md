@@ -1,6 +1,6 @@
 # github-mcp-gemini
 
-A zero-dependency remote MCP server that gives the Gemini app (`gemini.google.com`) read and write access to GitHub, shown in Gemini as **GitHub**, with surgical file patching, GitHub-verified signed commits, and per-repository limits.
+A zero-dependency remote MCP server that gives the Gemini app (`gemini.google.com`) read and write access to GitHub, shown in Gemini as **GitHub**, with surgical file patching and GitHub-verified signed commits.
 
 Built on [marciob/github-mcp](https://github.com/marciob/github-mcp) (MIT) and hardened for Gemini custom connectors.
 
@@ -10,7 +10,7 @@ Built on [marciob/github-mcp](https://github.com/marciob/github-mcp) (MIT) and h
 - **Exact display name**: advertises `serverInfo.name = "GitHub"` and `serverInfo.title = "GitHub"`.
 - **Surgical file patching (`patch_files`)**: exact search-and-replace across one or more files in a single atomic commit without re-sending entire files. Fails closed on missing targets, ambiguous matches, or binary files.
 - **Verified signed commits (`VERIFY_COMMITS=1`)**: writes commits via GitHub's GraphQL `createCommitOnBranch` mutation so GitHub signs them with the **Verified** badge (enabled by default with GitHub App auth, opt-in with fine-grained PATs).
-- **Per-repository limits**: supports private **GitHub App** authentication (RS256 JWT + cached 1-hour installation tokens scoped to selected repos) plus a server-side `REPOS` glob allowlist and `PROTECTED_BRANCHES` guardrails.
+- **GitHub App authentication**: supports a private **GitHub App** (RS256 JWT + cached 1-hour installation tokens). The server reaches every repository that the App or token reaches; there is no second list to maintain. `PROTECTED_BRANCHES` guards branches.
 - **Gemini-compatible OAuth 2.1 + schemas**: dynamic client registration with allowed redirect hosts and flat JSON schemas (no `anyOf`, `$ref`, or `additionalProperties`).
 
 ## Differences from GitHub's official MCP server and from marciob/github-mcp
@@ -21,7 +21,6 @@ Built on [marciob/github-mcp](https://github.com/marciob/github-mcp) (MIT) and h
 | Surgical multi-file patching | Not available (full-file rewrites) | Not available (`commit_files` full-file only) | **`patch_files`** (atomic search-and-replace, fail-closed) |
 | Verified signed commits | Unsigned REST commits | Unsigned REST git-data commits | **GraphQL `createCommitOnBranch`** (GitHub **Verified** badge) |
 | GitHub App auth (per-repo installation) | OAuth App / PAT | Fine-grained PAT only | **GitHub App (RS256 JWT + cached installation token)** or fine-grained PAT |
-| Server-side repo allowlist (`REPOS`) | No | Yes | Yes (defense in depth on top of App/PAT scope) |
 | Tool schema size and Gemini compatibility | ~43 verbose tools; dynamic registration issues | 21 flat Gemini-safe tools | **22 flat Gemini-safe tools** (adds `patch_files`) |
 | Setup guide and Gemini Allow automation | Manual | Basic README | **`docs/setup.md`, `scripts/setup.sh`, `scripts/gemini-allow-tools.mjs`** |
 
@@ -39,12 +38,12 @@ Read (13):
 
 | Tool | What it does |
 |---|---|
-| `list_repos` | Lists the repositories that the token and `REPOS` policy allow. |
+| `list_repos` | Lists the repositories that the token reaches. |
 | `get_repo_overview` | Returns default branch, branches, top-level tree, and README. |
 | `get_tree` | Lists files under a directory (one level or recursive). |
 | `read_files` | Reads up to 10 files (truncates long files at 2,000 lines with pagination). |
 | `grep_repo` | Searches every matching line in one repository tarball at any ref. |
-| `search_code` | GitHub search for code, issues, and pull requests (filtered to `REPOS`). |
+| `search_code` | GitHub search for code, issues, and pull requests. |
 | `list_commits` | Lists recent commits on a branch or path. |
 | `compare_refs` | Shows commits and unified diff between two refs. |
 | `list_pull_requests` | Lists pull requests. |
@@ -106,7 +105,6 @@ node scripts/gemini-allow-tools.mjs --connector GitHub --cdp-url http://127.0.0.
 | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | App auth | Private GitHub App credentials (recommended; key file must be mode `600`). |
 | `GITHUB_TOKEN_FILE` or `GITHUB_TOKEN` | PAT auth | Fine-grained GitHub PAT (file mode `600` recommended). |
 | `VERIFY_COMMITS` | No | `1` to commit via GraphQL `createCommitOnBranch` for GitHub-verified commits (default `1` for App auth, `0` for PAT). |
-| `REPOS` | No | Comma-separated repository glob allowlist (e.g. `owner/repo1,owner/repo2`). Default `*`. |
 | `PROTECTED_BRANCHES` | No | Comma-separated branch patterns protected from force-reset and delete (e.g. `main,release/*`). |
 | `READ_ONLY` | No | `1` to disable all write tools. |
 | `ADMIN_TOOLS` | No | `1` to enable `update_repo_settings` and `set_repo_topics`. |

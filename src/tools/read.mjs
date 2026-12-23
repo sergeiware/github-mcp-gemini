@@ -13,7 +13,7 @@ const GREP_MAX_LINE = 2_000;
 const GREP_BUDGET_MS = 20_000;
 
 export function readTools(ctx) {
-  const { gh, policy, target, resolve } = ctx;
+  const { gh, policy, appAuth, target, resolve } = ctx;
 
   const tools = [];
 
@@ -33,8 +33,22 @@ export function readTools(ctx) {
       const query = str(args, "query", { max: 100 })?.toLowerCase();
       const page = int(args, "page", { max: 100 }) ?? 1;
       const perPage = query ? 100 : PER_PAGE;
-      const rows = await gh.get("/user/repos", { query: { per_page: perPage, page, sort: "pushed", affiliation: "owner,collaborator,organization_member" }, signal });
-      const shown = rows.filter((r) => policy.allowsRepo(r.full_name) && (!query || r.full_name.toLowerCase().includes(query)));
+      // /user/repos refuses a GitHub App token (403). The App's own list has no
+      // sort order, so it is read in full and sorted here.
+      let rows;
+      if (appAuth) {
+        const all = [];
+        for (let p = 1; ; p++) {
+          const r = await gh.get("/installation/repositories", { query: { per_page: 100, page: p }, signal });
+          all.push(...r.repositories);
+          if (r.repositories.length < 100) break;
+        }
+        all.sort((a, b) => String(b.pushed_at ?? "").localeCompare(String(a.pushed_at ?? "")));
+        rows = all.slice((page - 1) * perPage, page * perPage);
+      } else {
+        rows = await gh.get("/user/repos", { query: { per_page: perPage, page, sort: "pushed", affiliation: "owner,collaborator,organization_member" }, signal });
+      }
+      const shown = rows.filter((r) => !query || r.full_name.toLowerCase().includes(query));
       const lines = shown.map((r) => `${r.full_name}  ${r.private ? "private" : "public"}  default:${r.default_branch}  pushed ${day(r.pushed_at)}${r.archived ? "  archived" : ""}${r.description ? `  ${r.description.slice(0, 120)}` : ""}`);
       const more = rows.length === perPage ? `\nMore may exist: call again with page ${page + 1}.` : "";
       return (lines.length ? lines.join("\n") : "No repository matched.") + more;
@@ -239,7 +253,7 @@ export function readTools(ctx) {
 
       if (kind === "code") {
         const r = await gh.get("/search/code", { query: { q, per_page: PER_PAGE, page }, accept: "application/vnd.github.text-match+json", signal });
-        const items = r.items.filter((i) => policy.allowsRepo(i.repository.full_name));
+        const items = r.items;
         const out = [`${r.total_count} results${r.incomplete_results ? " (incomplete)" : ""}. Page ${page}.`];
         for (const i of items) {
           out.push(`${i.repository.full_name}  ${i.path}`);
@@ -254,7 +268,6 @@ export function readTools(ctx) {
       const out = [`${r.total_count} results. Page ${page}.`];
       for (const i of r.items) {
         const full = i.repository_url.split("/repos/")[1];
-        if (!policy.allowsRepo(full)) continue;
         out.push(`${full}#${i.number}  ${i.pull_request ? "PR" : "issue"}  ${i.state}  ${i.title.slice(0, 150)}  (by ${i.user?.login ?? "?"}, updated ${day(i.updated_at)})`);
       }
       if (r.total_count > page * PER_PAGE) out.push(`More: call again with page ${page + 1}.`);

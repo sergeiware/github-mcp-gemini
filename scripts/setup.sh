@@ -23,12 +23,6 @@ if [ -z "$PUBLIC_URL" ]; then
   exit 1
 fi
 
-REPOS="${REPOS:-}"
-if [ -z "$REPOS" ]; then
-  read -r -p "Allowed repositories CSV (e.g. owner/repo1,owner/repo2 or *): " REPOS
-fi
-REPOS="${REPOS:-*}"
-
 PROTECTED_BRANCHES="${PROTECTED_BRANCHES:-main,master}"
 PORT="${PORT:-7814}"
 HOST="${HOST:-127.0.0.1}"
@@ -45,7 +39,6 @@ AUTH_MODE="${AUTH_MODE:-app}"
   echo "PORT=$PORT"
   echo "DATA_DIR=$DATA_DIR"
   echo "APPROVAL_SECRET_FILE=$APPROVAL_FILE"
-  echo "REPOS=$REPOS"
   echo "PROTECTED_BRANCHES=$PROTECTED_BRANCHES"
   if [ "$AUTH_MODE" = "app" ]; then
     GITHUB_APP_ID="${GITHUB_APP_ID:-}"

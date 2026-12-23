@@ -41,10 +41,11 @@ export function createApp({ config, fetch = globalThis.fetch }) {
         userAgent,
       })
     : createGitHub({ token: config.githubToken, apiUrl: config.githubApiUrl, fetch, userAgent });
-  const policy = createPolicy({ repos: config.repos, protectedBranches: config.protectedBranches });
+  const policy = createPolicy({ protectedBranches: config.protectedBranches });
   const ctx = toolContext({
     gh,
     policy,
+    appAuth: Boolean(config.githubApp),
     verifyCommits: Boolean(config.verifyCommits),
     protectDefaultBranch: Boolean(config.protectDefaultBranch),
     allowForcePush: config.allowForcePush !== false,

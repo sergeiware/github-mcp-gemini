@@ -326,7 +326,6 @@ test("safety guards refuse default-branch writes, force pushes, default-branch d
     config: {
       githubToken: ["tok", "test"].join("-"),
       githubApiUrl: "https://api.github.test",
-      repos: ["octo/app"],
       protectedBranches: ["main"],
       protectDefaultBranch: true,
       allowForcePush: false,
