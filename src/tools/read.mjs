@@ -5,7 +5,7 @@ import { seg, filePath } from "../github.mjs";
 import { readTarGz } from "../tar.mjs";
 import { ALWAYS, OWNER, REPO, REF, PER_PAGE, MAX_FILE_CHARS, MAX_FILE_LINES, MAX_TOTAL_CHARS, str, int, bool, list, oneOf, isBinary, day } from "./common.mjs";
 
-const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const MAX_TREE_ENTRIES = 2_000;
 const README_CHARS = 4_000;
 const GREP_MAX_FILE = 1024 * 1024;
