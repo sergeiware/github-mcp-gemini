@@ -1,6 +1,7 @@
 // Tests for the read tools, against a fake GitHub API.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { createApp } from "../src/app.mjs";
 import { fakeGitHub, config } from "./fake-github.mjs";
 
@@ -34,19 +35,30 @@ const setup = (extra) => {
   return { call, gh };
 };
 
-test("list_repos lists repositories and keeps to REPOS", async () => {
-  const { call } = setup({ repos: ["alice/*"] });
+test("list_repos lists every repository the token reaches", async () => {
+  const { call } = setup();
   const r = await call("list_repos", {});
   assert.match(r.content[0].text, /alice\/app  private  default:main/);
-  assert.doesNotMatch(r.content[0].text, /bob\/other/);
+  assert.match(r.content[0].text, /bob\/other/);
 });
 
-test("a repository outside REPOS is refused before any call to GitHub", async () => {
-  const { call, gh } = setup({ repos: ["alice/app"] });
-  const r = await call("get_repo_overview", { owner: "bob", repo: "other" });
-  assert.equal(r.isError, true);
-  assert.match(r.content[0].text, /does not give access/);
-  assert.equal(gh.calls.length, 0);
+test("list_repos with a GitHub App reads the App's own list, newest push first, past one page", async () => {
+  const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+  const row = (i) => ({ full_name: `alice/r${i}`, private: true, default_branch: "main", pushed_at: new Date(Date.UTC(2026, 0, 1) + i * 86400000).toISOString() });
+  const gh = fakeGitHub({
+    "POST /app/installations/2/access_tokens": { status: 201, body: { token: "t", expires_at: "2099-01-01T00:00:00Z" } },
+    "GET /user/repos": { status: 403, body: { message: "Resource not accessible by integration" } },
+    "GET /installation/repositories": (u) => {
+      const p = Number(u.searchParams.get("page"));
+      return { body: { total_count: 103, repositories: Array.from({ length: p === 1 ? 100 : 3 }, (_, i) => row((p - 1) * 100 + i)) } };
+    },
+  });
+  const { server } = createApp({ config: config({ githubToken: null, githubApp: { appId: "1", installationId: "2", privateKey } }), fetch: gh.fetch });
+  const r = (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_repos", arguments: {} } })).result;
+  assert.ok(!r.isError, r.content[0].text);
+  assert.match(r.content[0].text, /^alice\/r102 /);
+  const q = (await server.handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_repos", arguments: { query: "r102" } } })).result;
+  assert.match(q.content[0].text, /^alice\/r102 /);
 });
 
 test("get_repo_overview gives branches, top level and README", async () => {
@@ -96,13 +108,12 @@ test("read_files at a branch with a slash keeps the slash in the path", async ()
   assert.equal(c.url.searchParams.get("ref"), "feature/x");
 });
 
-test("search_code adds the repository and drops results outside REPOS", async () => {
-  const { call, gh } = setup({ repos: ["alice/*"] });
+test("search_code adds the repository and shows each match", async () => {
+  const { call, gh } = setup();
   const t = (await call("search_code", { query: "createServer", owner: "alice", repo: "app" })).content[0].text;
   assert.equal(gh.calls[0].url.searchParams.get("q"), "createServer repo:alice/app");
   assert.match(t, /alice\/app  src\/index.ts/);
   assert.match(t, /export function createServer\(\)/);
-  assert.doesNotMatch(t, /bob/);
 });
 
 test("the GitHub token goes only in the Authorization header", async () => {

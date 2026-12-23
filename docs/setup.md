@@ -70,8 +70,7 @@ GITHUB_APP_PRIVATE_KEY_FILE=~/.github-mcp-gemini/github-app.pem
 # GITHUB_TOKEN_FILE=~/.github-mcp-gemini/github.token
 # VERIFY_COMMITS=1
 
-# Per-repository allowlist and protected branches
-REPOS=your-org/repo-a,your-org/repo-b
+# Protected branches
 PROTECTED_BRANCHES=main,master,release/*
 ```
 

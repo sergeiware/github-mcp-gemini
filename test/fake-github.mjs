@@ -22,7 +22,6 @@ export function fakeGitHub(routes) {
 export const config = (extra = {}) => ({
   githubToken: ["test", "github", "token", "never", "logged"].join("-"),
   githubApiUrl: "https://api.github.test",
-  repos: ["*"],
   protectedBranches: [],
   readOnly: false,
   ...extra,

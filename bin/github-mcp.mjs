@@ -42,7 +42,7 @@ async function main([cmd, ...rest]) {
     const oauth = oauthOf(config);
     const running = await serveHttp({ server, adminToken: config.adminToken, oauth, route: config.route, host: config.host, port: config.port, log });
     log(`github-mcp-gemini ${packageVersion()} listens on http://${config.host}:${running.port}${config.route} for ${config.publicUrl}`);
-    log(`${tools.length} tools${config.readOnly ? " (read-only)" : ""}${config.adminTools && !config.readOnly ? " (with settings tools)" : ""}${config.verifyCommits ? " (verified commits)" : ""}. Auth: ${config.githubApp ? "GitHub App" : "PAT"}. Repositories: ${config.repos.join(", ")}. Protected branches: ${config.protectedBranches.join(", ") || "none"}`);
+    log(`${tools.length} tools${config.readOnly ? " (read-only)" : ""}${config.adminTools && !config.readOnly ? " (with settings tools)" : ""}${config.verifyCommits ? " (verified commits)" : ""}. Auth: ${config.githubApp ? "GitHub App" : "PAT"}. Protected branches: ${config.protectedBranches.join(", ") || "none"}`);
     if (config.approvalSecretFile) log(`approval secret: in ${config.approvalSecretFile}`);
     const stop = () => running.close().then(() => process.exit(0));
     process.on("SIGTERM", stop);
@@ -68,7 +68,6 @@ async function main([cmd, ...rest]) {
     console.log(`Listens on: http://${config.host}:${config.port}${config.route}`);
     console.log(`Allowed redirect hosts: ${config.redirectHosts.join(", ")}`);
     console.log(`Verified commits (GraphQL): ${config.verifyCommits ? "enabled" : "disabled"}`);
-    console.log(`Repositories: ${config.repos.join(", ")}`);
     console.log(`Protected branches: ${config.protectedBranches.join(", ") || "none"}`);
     console.log(`Tools (${tools.length}): ${tools.map((t) => t.name).join(", ")}`);
     console.log(`Admin token: ${config.adminToken ? "set" : "not set"}`);
