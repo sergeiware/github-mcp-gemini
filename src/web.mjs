@@ -8,6 +8,8 @@
 //
 // One POST carries one JSON-RPC message, and the answer is one JSON object,
 // as in http.mjs.
+import { favicon } from "./icon.mjs";
+
 export const MAX_BODY = 4 * 1024 * 1024;
 
 // `server`: the object of createServer in rpc.mjs.
@@ -30,6 +32,8 @@ export function createWebHandler({ server, verifyToken, resource, authServer, sc
     // function sees is the path of the function.
     const op = url.searchParams.get("op");
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    const icon = request.method === "GET" || request.method === "HEAD" ? favicon(op === "favicon" ? "/favicon.ico" : url.pathname) : null;
+    if (icon) return new Response(request.method === "HEAD" ? null : icon.body, { status: 200, headers: { "content-type": icon.type, "cache-control": "public, max-age=86400" } });
     if (op === "resource" || url.pathname.startsWith("/.well-known/oauth-protected-resource")) return json(resourceMetadata);
     if (op === "auth-server" || url.pathname.startsWith("/.well-known/oauth-authorization-server") || url.pathname.startsWith("/.well-known/openid-configuration")) {
       // Some clients ask the resource host for the metadata of the

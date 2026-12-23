@@ -1,5 +1,6 @@
 // Puts the parts together: GitHub client, policy, tools, MCP server.
 import fs from "node:fs";
+import { ICONS } from "./icon.mjs";
 import { createServer } from "./rpc.mjs";
 import { createGitHub, createGitHubAppAuth } from "./github.mjs";
 import { createPolicy } from "./policy.mjs";
@@ -56,7 +57,7 @@ export function createApp({ config, fetch = globalThis.fetch }) {
   const server = createServer({
     tools,
     instructions: instructions(config),
-    serverInfo: { name: "GitHub", title: "GitHub", version: packageVersion() },
+    serverInfo: { name: "GitHub", title: "GitHub", version: packageVersion(), icons: ICONS },
   });
   return { server, gh, policy, tools };
 }
