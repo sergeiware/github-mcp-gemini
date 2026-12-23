@@ -9,8 +9,8 @@ import { ALWAYS, OWNER, REPO, PER_PAGE, str, int, bool, list, oneOf, day } from 
 import { formatFiles } from "./diff.mjs";
 import { branchName } from "./git.mjs";
 
-const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
-const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const ACT = "To change the repository, always call this tool, and never say that a change is done before the tool confirms it.";
 const BODY_CHARS = 6_000;
 const NUMBER = { type: "integer", description: "The number of the pull request or issue." };
@@ -161,7 +161,7 @@ export function collabTools(ctx) {
       },
       required: ["owner", "repo", "number"],
     },
-    annotations: { ...WRITE, destructiveHint: true },
+    annotations: WRITE,
     write: true,
     async run(args, { signal }) {
       const { base } = target(args);

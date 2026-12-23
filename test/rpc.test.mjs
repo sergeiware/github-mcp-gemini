@@ -50,6 +50,20 @@ test("each tool has a plain schema, a description that says to call it, and hint
     plain(t.inputSchema, t.name);
     assert.match(t.description, /always call this tool/);
     assert.equal(typeof t.annotations.readOnlyHint, "boolean");
+    assert.equal(t.annotations.openWorldHint, false, `${t.name}: openWorldHint must be false`);
+  }
+});
+
+test("only irreversible branch and repository settings tools are marked destructive", async () => {
+  const destructive = new Set(["reset_branch", "delete_branch", "update_repo_settings", "set_repo_topics"]);
+  const r = await server.handle({ jsonrpc: "2.0", id: 7, method: "tools/list" });
+  for (const t of r.result.tools) {
+    assert.equal(t.annotations.openWorldHint, false, `${t.name}: openWorldHint must be false`);
+    assert.equal(
+      t.annotations.destructiveHint,
+      destructive.has(t.name),
+      `${t.name}: unexpected destructiveHint=${t.annotations.destructiveHint}`,
+    );
   }
 });
 

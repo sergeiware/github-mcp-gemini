@@ -17,8 +17,8 @@
 import { ToolError } from "../rpc.mjs";
 import { ALWAYS, OWNER, REPO, str, bool, list, oneOf } from "./common.mjs";
 
-const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
-const ADMIN = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true };
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const ADMIN = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
 const ACT = "To change the repository, always call this tool, and never say that a change is done before the tool confirms it.";
 
 // The limits of "Leave fork network", from the GitHub docs.
