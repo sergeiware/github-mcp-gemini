@@ -8,6 +8,8 @@ import { ToolError } from "../rpc.mjs";
 import { ALWAYS, OWNER, REPO, PER_PAGE, str, int, bool, list, oneOf, day } from "./common.mjs";
 import { formatFiles } from "./diff.mjs";
 import { branchName } from "./git.mjs";
+import { filePath } from "../github.mjs";
+import { DOCS_ONLY_REFUSAL, checkPrFiles, isDocsOnlyRepo } from "../docs-only.mjs";
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
@@ -19,7 +21,7 @@ const who = (u) => u?.login ?? "?";
 const cut = (t, n = BODY_CHARS) => (!t ? "(empty)" : t.length > n ? `${t.slice(0, n)}\n[cut: ${t.length - n} more characters]` : t);
 
 export function collabTools(ctx) {
-  const { gh, target } = ctx;
+  const { gh, target, docsOnlyDefaultBranchRepos = [], docsOnlyMergeLabel = "needs-harness-review" } = ctx;
   const tools = [];
 
   tools.push({
@@ -164,7 +166,7 @@ export function collabTools(ctx) {
     annotations: WRITE,
     write: true,
     async run(args, { signal }) {
-      const { base } = target(args);
+      const { owner, repo, base } = target(args);
       const n = int(args, "number");
       if (n === undefined) throw new ToolError('"number" is required');
       const body = {
@@ -174,6 +176,48 @@ export function collabTools(ctx) {
         commit_message: str(args, "commit_message", { max: 20_000 }),
       };
       for (const k of Object.keys(body)) if (body[k] === undefined) delete body[k];
+
+      if (isDocsOnlyRepo(owner, repo, docsOnlyDefaultBranchRepos)) {
+        const [repoInfo, pr] = await Promise.all([
+          gh.get(base, { signal }),
+          gh.get(`${base}/pulls/${n}`, { signal }),
+        ]);
+        if (pr.base?.ref === repoInfo.default_branch) {
+          const headSha = pr.head?.sha;
+          if (!headSha) throw new ToolError(`Pull request #${n} has no head SHA; cannot verify before merge.`);
+          if (body.sha && body.sha.toLowerCase() !== headSha.toLowerCase()) {
+            throw new ToolError(`The head of #${n} is not ${body.sha}: the branch changed. Read the pull request again.`);
+          }
+          const files = [];
+          for (let page = 1; page <= 30; page++) {
+            const batch = await gh.get(`${base}/pulls/${n}/files`, { query: { per_page: 100, page }, signal });
+            if (!Array.isArray(batch) || batch.length === 0) break;
+            files.push(...batch);
+            if (batch.length < 100) break;
+          }
+          const symlinkPaths = new Set();
+          const tree = await gh.get(`${base}/git/trees/${headSha}`, { query: { recursive: "1" }, signal });
+          for (const entry of tree?.tree ?? []) {
+            if (entry?.mode === "120000" && entry.path) symlinkPaths.add(entry.path);
+          }
+          if (tree?.truncated) {
+            for (const f of files) {
+              if (f.status === "removed" || !f.filename) continue;
+              const entry = await gh.get(`${base}/contents/${filePath(f.filename)}`, { query: { ref: headSha }, signal });
+              if (!entry || Array.isArray(entry) || entry.type === "symlink") symlinkPaths.add(f.filename);
+            }
+          }
+          const verdict = checkPrFiles(files, symlinkPaths);
+          if (!verdict.ok) {
+            if (docsOnlyMergeLabel) {
+              await gh.request("POST", `${base}/issues/${n}/labels`, { body: { labels: [docsOnlyMergeLabel] }, signal }).catch(() => {});
+            }
+            return DOCS_ONLY_REFUSAL;
+          }
+          body.sha = headSha;
+        }
+      }
+
       try {
         const r = (await gh.request("PUT", `${base}/pulls/${n}/merge`, { body, signal })).data;
         return `Merged pull request #${n} with ${body.merge_method}: ${r.sha}. ${r.message ?? ""}`.trim();

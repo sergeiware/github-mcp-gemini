@@ -88,6 +88,8 @@ export function loadConfig(env = process.env) {
     protectedBranches: csv(env.PROTECTED_BRANCHES),
     protectDefaultBranch: env.ALLOW_DEFAULT_BRANCH_WRITES === undefined ? true : !flag(env.ALLOW_DEFAULT_BRANCH_WRITES),
     allowForcePush: flag(env.ALLOW_FORCE_PUSH),
+    docsOnlyDefaultBranchRepos: csv(env.DOCS_ONLY_DEFAULT_BRANCH_REPOS),
+    docsOnlyMergeLabel: (env.DOCS_ONLY_MERGE_LABEL || "needs-harness-review").trim(),
     readOnly: flag(env.READ_ONLY),
     adminTools: flag(env.ADMIN_TOOLS),
     verifyCommits,

@@ -3,7 +3,7 @@
 import { seg, filePath } from "../github.mjs";
 import { str } from "./common.mjs";
 
-export function toolContext({ gh, policy, appAuth = false, verifyCommits = false, protectDefaultBranch = false, allowForcePush = true }) {
+export function toolContext({ gh, policy, appAuth = false, verifyCommits = false, protectDefaultBranch = false, allowForcePush = true, docsOnlyDefaultBranchRepos = [], docsOnlyMergeLabel = "needs-harness-review" }) {
   const repoPath = (owner, repo) => `/repos/${seg(owner)}/${seg(repo)}`;
 
   // Checks the owner and repo names, and gives the API path.
@@ -22,5 +22,5 @@ export function toolContext({ gh, policy, appAuth = false, verifyCommits = false
     return { sha: c.sha, tree: c.commit.tree.sha, ref: name };
   }
 
-  return { gh, policy, appAuth, verifyCommits, protectDefaultBranch, allowForcePush, repoPath, target, resolve };
+  return { gh, policy, appAuth, verifyCommits, protectDefaultBranch, allowForcePush, docsOnlyDefaultBranchRepos, docsOnlyMergeLabel, repoPath, target, resolve };
 }
