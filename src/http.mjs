@@ -8,6 +8,7 @@
 // proxy in front ends TLS.
 import http from "node:http";
 import crypto from "node:crypto";
+import { favicon } from "./icon.mjs";
 
 export const MAX_HTTP_BODY = 4 * 1024 * 1024;
 // The OAuth paths take no auth, so their bodies stay small.
@@ -70,6 +71,11 @@ export function serveHttp({ server, adminToken = null, oauth = null, route, port
     };
     try {
       const pathname = new URL(req.url, "http://local").pathname;
+      const icon = req.method === "GET" || req.method === "HEAD" ? favicon(pathname) : null;
+      if (icon) {
+        res.writeHead(200, { "content-type": icon.type, "content-length": Buffer.byteLength(icon.body), "cache-control": "public, max-age=86400" });
+        return res.end(req.method === "HEAD" ? undefined : icon.body);
+      }
       if (oauth && oauth.handles(pathname)) {
         const body = await readBody(req, MAX_OAUTH_BODY);
         if (body === null) return send(413, { error: "the body is too big" }, { connection: "close" });

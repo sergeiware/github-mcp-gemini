@@ -58,3 +58,4 @@ const handle = createWebHandler({
 export const GET = handle;
 export const POST = handle;
 export const OPTIONS = handle;
+export const HEAD = handle;
