@@ -118,6 +118,14 @@ node scripts/gemini-allow-tools.mjs --connector "GitHub" --cdp-url "http://127.0
 
 Pass `--dry-run` first to inspect the connector page without clicking.
 
+### If Gemini still asks for approval
+
+A [Gemini support thread](https://support.google.com/gemini/thread/477912799) reports a Google bug on web and mobile: tapping **Always allow** in the pop-up inside a chat changes the saved setting for that tool back to **Always ask**.
+
+- Do not tap **Always allow** in the pop-up. **Allow once** leaves the saved setting alone.
+- If the web app starts asking, open the connector settings and check that every tool is still set to **Allow**. Set any that are not.
+- The mobile app may ask even when every tool is set to **Allow**. No server setting is known to prevent that.
+
 ## 6. Verify with a real write test
 
 1. Start a new chat in Gemini and mention `@GitHub`.
