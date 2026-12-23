@@ -76,6 +76,7 @@ export function loadConfig(env = process.env) {
     githubToken,
     githubApp: hasApp ? { appId: githubAppId, installationId: githubAppInstallationId, privateKey: githubAppPrivateKey } : null,
     githubApiUrl: env.GITHUB_API_URL || "https://api.github.com",
+    githubCloneUrl: env.GITHUB_CLONE_URL || "https://github.com",
     publicUrl,
     route,
     approvalSecret,

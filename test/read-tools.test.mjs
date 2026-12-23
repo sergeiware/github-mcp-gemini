@@ -2,6 +2,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { createApp } from "../src/app.mjs";
 import { fakeGitHub, config } from "./fake-github.mjs";
 
@@ -180,4 +184,28 @@ test("grep_repo finds lines in the tarball, keeps to the path, and handles long 
   assert.match(some, /^1 matching lines/);
   const bad = await call({ owner: "alice", repo: "app", pattern: "(", regex: true });
   assert.match(bad, /not valid/);
+});
+
+test("grep_repo searches a large repository through a cached copy, not the tarball", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "grep-"));
+  const origin = path.join(root, "alice", "app.git");
+  const work = path.join(root, "work");
+  const git = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { stdio: "pipe" });
+  fs.mkdirSync(path.join(work, "src"), { recursive: true });
+  fs.writeFileSync(path.join(work, "README.md"), "createServer is here\n");
+  fs.writeFileSync(path.join(work, "src/a.ts"), "const x = 1;\nexport function createServer() {}\n");
+  git("init", "--quiet", "-b", "main", work);
+  git("-C", work, "add", "-A");
+  git("-C", work, "commit", "--quiet", "-m", "one");
+  git("clone", "--quiet", "--bare", work, origin);
+  const gh = fakeGitHub({ ...routes, [`GET ${R}`]: { body: { ...routes[`GET ${R}`].body, size: 260_000 } } });
+  const { server } = createApp({ config: config({ dataDir: path.join(root, "data"), githubCloneUrl: `file://${root}` }), fetch: gh.fetch });
+  const call = async (args) => (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "grep_repo", arguments: { owner: "alice", repo: "app", ...args } } })).result.content[0].text;
+  const all = await call({ pattern: "createServer(" });
+  assert.match(all, /^1 matching lines at main \(large repository/);
+  assert.match(all, /^src\/a.ts:2: export function createServer\(\) \{\}$/m);
+  assert.match(await call({ pattern: "createserver", ignore_case: true }), /^2 matching lines/);
+  assert.match(await call({ pattern: "create", path: "src/" }), /^1 matching lines at main under src\//);
+  assert.match(await call({ pattern: "x", ref: "no-such-branch" }), /could not be downloaded/);
+  fs.rmSync(root, { recursive: true, force: true });
 });

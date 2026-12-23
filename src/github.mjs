@@ -155,7 +155,7 @@ export function createGitHub({ token, getToken, apiUrl = "https://api.github.com
 
   const get = (path, opts) => request("GET", path, opts).then((r) => r.data);
 
-  return { request, get, graphql };
+  return { request, get, graphql, token: () => loadAuth({}) };
 }
 
 // One part of a path, for a URL. A path of a file keeps its slashes.

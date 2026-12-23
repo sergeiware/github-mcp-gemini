@@ -11,9 +11,11 @@ const README_CHARS = 4_000;
 const GREP_MAX_FILE = 1024 * 1024;
 const GREP_MAX_LINE = 2_000;
 const GREP_BUDGET_MS = 20_000;
+const GREP_LARGE_REPO_KB = 50_000;
+const GREP_FETCH_WAIT_MS = 25_000;
 
 export function readTools(ctx) {
-  const { gh, policy, appAuth, target, resolve } = ctx;
+  const { gh, policy, appAuth, target, resolve, checkouts } = ctx;
 
   const tools = [];
 
@@ -298,7 +300,7 @@ export function readTools(ctx) {
     },
     annotations: READ,
     async run(args, { signal }) {
-      const { base } = await target(args);
+      const { base, owner, repo } = await target(args);
       const pattern = str(args, "pattern", { required: true, max: 500 });
       const ref = str(args, "ref", { max: 250 });
       const prefix = (str(args, "path", { max: 1000 }) ?? "").replace(/^\/+/, "");
@@ -310,7 +312,17 @@ export function readTools(ctx) {
       } catch (e) {
         throw new ToolError(`The regular expression is not valid: ${e.message}`);
       }
-      const at = ref ?? (await gh.get(base, { signal })).default_branch;
+      const info = await gh.get(base, { signal });
+      const at = ref ?? info.default_branch;
+      const where = `at ${at}${prefix ? ` under ${prefix}` : ""}`;
+      const narrow = (stoppedAt) => {
+        if (stoppedAt === "max_results") return [`Stopped at ${max} lines. Give a narrower path or pattern, or a larger max_results.`];
+        return stoppedAt === "time" ? ["Stopped early to stay inside the time limit. Give a narrower path."] : [];
+      };
+      if (info.size > GREP_LARGE_REPO_KB) {
+        const found = await checkouts.grep({ owner, repo, ref: at, pattern, regex: bool(args, "regex"), ignoreCase: flags === "i", prefix, max, waitMs: GREP_FETCH_WAIT_MS, timeMs: GREP_BUDGET_MS });
+        return [`${found.hits.length} matching lines ${where} (large repository: binary files skipped).`, ...found.hits, ...narrow(found.stoppedAt)].join("\n");
+      }
       const r = await gh.request("GET", `${base}/tarball/${filePath(at)}`, { as: "buffer", signal });
       const hits = [];
       let files = 0;
@@ -342,10 +354,7 @@ export function readTools(ctx) {
         return true;
       });
       const head = `${hits.length} matching lines in ${files} files at ${at}${prefix ? ` under ${prefix}` : ""}${skipped ? ` (${skipped} binary or large files skipped)` : ""}.`;
-      const notes = [];
-      if (stoppedAt === "max_results") notes.push(`Stopped at ${max} lines. Give a narrower path or pattern, or a larger max_results.`);
-      if (stoppedAt === "time") notes.push("Stopped early to stay inside the time limit. Give a narrower path.");
-      return [head, ...hits, ...notes].join("\n");
+      return [head, ...hits, ...narrow(stoppedAt)].join("\n");
     },
   });
 
