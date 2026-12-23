@@ -11,8 +11,8 @@ import { branchName } from "./git.mjs";
 import { filePath } from "../github.mjs";
 import { DOCS_ONLY_REFUSAL, checkPrFiles, isDocsOnlyRepo } from "../docs-only.mjs";
 
-const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const ACT = "To change the repository, always call this tool, and never say that a change is done before the tool confirms it.";
 const BODY_CHARS = 6_000;
 const NUMBER = { type: "integer", description: "The number of the pull request or issue." };
@@ -163,7 +163,7 @@ export function collabTools(ctx) {
       },
       required: ["owner", "repo", "number"],
     },
-    annotations: WRITE,
+    annotations: { ...WRITE, destructiveHint: true },
     write: true,
     async run(args, { signal }) {
       const { owner, repo, base } = target(args);
