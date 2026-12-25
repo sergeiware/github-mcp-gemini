@@ -12,8 +12,8 @@
 //
 // Adapted from openmsg (src/oauth.mjs), with these changes: a list of allowed
 // redirect hosts, short access tokens, detection of a reused refresh token,
-// removal of clients that the owner never approved, and stores with no
-// prototype.
+// no stored state for a client before the owner approves it, and stores with
+// no prototype.
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -23,7 +23,7 @@ const ACCESS_MS = 3_600_000;
 const REFRESH_MS = 30 * 24 * 3_600_000;
 const UNAPPROVED_MS = 3_600_000;
 const MAX_APPROVED = 20;
-const MAX_PENDING = 10;
+const MAX_CLIENT_ID = 2048;
 const SLOW_AFTER = 10;
 const SCOPE = "github";
 
@@ -37,6 +37,7 @@ export const DEFAULT_REDIRECT_HOSTS = [
 
 const random = (bytes = 32) => crypto.randomBytes(bytes).toString("base64url");
 const hash = (value) => crypto.createHash("sha256").update(String(value)).digest("hex");
+const sign = (key, purpose, value) => crypto.createHmac("sha256", key).update(`${purpose}:${value}`).digest("base64url");
 export const sameText = (a, b) => {
   const x = crypto.createHash("sha256").update(String(a)).digest();
   const y = crypto.createHash("sha256").update(String(b)).digest();
@@ -60,7 +61,7 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
   // the file gives no token that works.
   // The command `github-mcp revoke` edits the same file while the server
   // runs, so the server reads the file again when its time of change moves.
-  const store = { clients: bare(), access: bare(), refresh: bare(), used: bare() };
+  const store = { clients: bare(), access: bare(), refresh: bare(), used: bare(), keys: bare() };
   let seen = 0;
   const mtime = () => {
     try {
@@ -87,6 +88,7 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     for (const kind of ["access", "refresh", "used"]) {
       for (const [k, v] of Object.entries(store[kind])) if (v.exp < t) delete store[kind][k];
     }
+    pruneClients();
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 1) + "\n", { mode: 0o600 });
@@ -173,6 +175,19 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     }
   }
 
+  const full = () => Object.values(store.clients).filter((c) => c.approved).length >= MAX_APPROVED;
+
+  function pendingClient(id) {
+    if (typeof id !== "string" || id.length > MAX_CLIENT_ID || !store.keys.registration) return null;
+    const cut = id.lastIndexOf(".");
+    const unsigned = id.slice(0, cut);
+    if (cut === -1 || !sameText(id.slice(cut + 1), sign(store.keys.registration, "id", unsigned))) return null;
+    const [name, redirectUris, method, at] = JSON.parse(Buffer.from(unsigned.slice(unsigned.indexOf(".") + 1), "base64url").toString("utf8"));
+    if (now() - at > UNAPPROVED_MS) return null;
+    const secret = method === "none" ? null : hash(sign(store.keys.registration, "secret", id));
+    return { name, redirectUris, method, secret, approved: false, at: new Date(at).toISOString() };
+  }
+
   function register(req, body, send) {
     if (req.method !== "POST") return send(405, null, { allow: "POST" });
     let meta;
@@ -189,34 +204,31 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
         error_description: "each redirect_uri must be https on an allowed host. The owner sets the hosts in ALLOWED_REDIRECT_HOSTS.",
       });
     }
-    // Registration needs no auth, so a stranger can register too. Clients
-    // that the owner never approved go after one hour, and the oldest of them
-    // goes when there are too many. Approved clients are never pushed out.
-    pruneClients();
-    const all = Object.entries(store.clients);
-    if (all.filter(([, c]) => c.approved).length >= MAX_APPROVED) {
+    // Registration needs no auth, so a stranger can register too. The client
+    // id carries its own signed metadata for one hour, and only an approval
+    // stores a client, so no number of strangers can push the owner out.
+    if (full()) {
       return send(400, { error: "invalid_client_metadata", error_description: "this server holds the most clients that it takes. The owner runs: github-mcp revoke <id>" });
     }
-    const pending = all.filter(([, c]) => !c.approved).sort((a, b) => a[1].at.localeCompare(b[1].at));
-    while (pending.length >= MAX_PENDING) delete store.clients[pending.shift()[0]];
     const method = ["client_secret_post", "client_secret_basic"].includes(meta.token_endpoint_auth_method) ? meta.token_endpoint_auth_method : "none";
-    const id = `c_${random(12)}`;
-    const secret = method === "none" ? null : random(32);
-    store.clients[id] = {
-      name: String(meta.client_name ?? "a client").slice(0, 80),
-      redirectUris: uris,
-      method,
-      secret: secret ? hash(secret) : null,
-      approved: false,
-      at: new Date(now()).toISOString(),
-    };
-    save();
-    log(`registered the client ${id} (${store.clients[id].name})`);
+    if (!store.keys.registration) {
+      store.keys.registration = random(32);
+      save();
+    }
+    const name = String(meta.client_name ?? "a client").slice(0, 80);
+    const claims = Buffer.from(JSON.stringify([name, uris, method, now()])).toString("base64url");
+    const unsigned = `c_${random(12)}.${claims}`;
+    const id = `${unsigned}.${sign(store.keys.registration, "id", unsigned)}`;
+    if (id.length > MAX_CLIENT_ID) {
+      return send(400, { error: "invalid_client_metadata", error_description: "the redirect_uris are too long" });
+    }
+    const secret = method === "none" ? null : sign(store.keys.registration, "secret", id);
+    log(`registered the client ${id} (${name})`);
     return send(201, {
       client_id: id,
       ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
       client_id_issued_at: Math.floor(now() / 1000),
-      client_name: store.clients[id].name,
+      client_name: name,
       redirect_uris: uris,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
@@ -224,8 +236,7 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     });
   }
 
-  function page(params, error = null) {
-    const client = store.clients[params.client_id];
+  function page(client, params, error = null) {
     const host = new URL(params.redirect_uri).host;
     const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "scope", "resource"]
       .map((k) => `<input type="hidden" name="${k}" value="${escape(params[k] ?? "")}">`)
@@ -247,7 +258,7 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
 
   async function authorize(req, body, { send, html, redirect, pause }) {
     const params = req.method === "POST" ? Object.fromEntries(new URLSearchParams(body)) : Object.fromEntries(new URL(req.url, "http://local").searchParams);
-    const client = has(store.clients, params.client_id) ? store.clients[params.client_id] : null;
+    const client = has(store.clients, params.client_id) ? store.clients[params.client_id] : pendingClient(params.client_id);
     // With no known client or no known address, the page sends nobody back,
     // because the address could belong to an attacker.
     if (!client) return html(400, "<p>Unknown client. Register it first.</p>");
@@ -262,7 +273,7 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
     };
     if (req.method === "GET" && (params.response_type ?? "code") !== "code") return html(400, "<p>Only response_type=code is supported.</p>");
     if (!params.code_challenge || params.code_challenge_method !== "S256") return html(400, "<p>PKCE with S256 is required.</p>");
-    if (req.method === "GET") return html(200, page(params));
+    if (req.method === "GET") return html(200, page(client, params));
     if (req.method !== "POST") return send(405, null, { allow: "GET, POST" });
 
     // The secret is compared first, so wrong tries from a stranger never
@@ -274,12 +285,14 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
       tries.push(t);
       await pause(tries.length > SLOW_AFTER ? 3000 : 500);
       log(`refused an approval for ${params.client_id}: wrong secret`);
-      return html(401, page(params, "That is not the approval secret. Try again."));
+      return html(401, page(client, params, "That is not the approval secret. Try again."));
     }
+    if (!client.approved && full()) return html(400, "<p>This server holds the most clients that it takes. Remove one with: github-mcp-gemini revoke &lt;id&gt;</p>");
     for (const [k, v] of codes) if (v.exp < t) codes.delete(k);
     const code = random(32);
     codes.set(hash(code), { client: params.client_id, redirectUri: params.redirect_uri, challenge: params.code_challenge, exp: t + CODE_MS });
     client.approved = true;
+    store.clients[params.client_id] = client;
     save();
     log(`the owner approved the client ${params.client_id} (${client.name})`);
     return back({ code });
