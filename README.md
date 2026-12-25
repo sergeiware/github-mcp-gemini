@@ -6,7 +6,7 @@ Built on [marciob/github-mcp](https://github.com/marciob/github-mcp) (MIT) and h
 
 ## Highlights
 
-- **Zero npm dependencies**: runs on Node.js 22+ using built-in `fetch` and `node:crypto`.
+- **Zero npm dependencies**: runs on Node.js 22.13+ using built-in `fetch` and `node:crypto`.
 - **Exact display name**: advertises `serverInfo.name = "GitHub"` and `serverInfo.title = "GitHub"`.
 - **Surgical file patching (`patch_files`)**: exact search-and-replace across one or more files in a single atomic commit without re-sending entire files. Fails closed on missing targets, ambiguous matches, or binary files.
 - **Verified signed commits (`VERIFY_COMMITS=1`)**: writes commits via GitHub's GraphQL `createCommitOnBranch` mutation so GitHub signs them with the **Verified** badge (enabled by default with GitHub App auth, opt-in with fine-grained PATs).

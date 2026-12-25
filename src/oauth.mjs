@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 
 const CODE_MS = 5 * 60_000;
 const ACCESS_MS = 3_600_000;
@@ -25,6 +26,7 @@ const UNAPPROVED_MS = 3_600_000;
 const MAX_APPROVED = 20;
 const MAX_CLIENT_ID = 2048;
 const SLOW_AFTER = 10;
+const LOCK_WAIT_MS = 10_000;
 const SCOPE = "github";
 
 // Gemini OAuth redirect hosts only by default. Other clients can be added via
@@ -46,6 +48,11 @@ export const sameText = (a, b) => {
 const escape = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const bare = (o = {}) => Object.assign(Object.create(null), o);
 const has = (o, k) => typeof k === "string" && Object.hasOwn(o, k);
+const jsonObject = (text) => {
+  const value = JSON.parse(text || "{}");
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("not a JSON object");
+  return value;
+};
 
 // `redirectHosts`: a list of host names, or ["*"] for any https host.
 export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHosts = DEFAULT_REDIRECT_HOSTS, title = "GitHub", now = () => Date.now(), log = () => {} }) {
@@ -60,40 +67,47 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
   // Clients and tokens survive a restart. A token is kept as its digest, so
   // the file gives no token that works.
   // The command `github-mcp revoke` edits the same file while the server
-  // runs, so the server reads the file again when its time of change moves.
+  // runs, so each use reads the file again, and each change runs in `locked`.
   const store = { clients: bare(), access: bare(), refresh: bare(), used: bare(), keys: bare() };
-  let seen = 0;
-  const mtime = () => {
-    try {
-      return fs.statSync(file).mtimeMs;
-    } catch {
-      return 0;
-    }
-  };
   const load = () => {
-    const m = mtime();
-    if (m === seen) return;
-    seen = m;
+    let text = "{}";
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (e) {
+      // No file yet. After any other error, a save would erase the clients.
+      if (e.code !== "ENOENT") throw e;
+    }
     for (const k of Object.keys(store)) store[k] = bare();
     try {
-      const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+      const saved = JSON.parse(text);
       for (const k of Object.keys(store)) if (saved[k] && typeof saved[k] === "object") store[k] = bare(saved[k]);
     } catch {
-      // No file yet.
+      // A damaged file counts as empty.
     }
   };
-  load();
+  // Runs `change` on fresh state while no other process changes the file.
+  // SQLite serves only as the lock: Node has no file lock of its own, and the
+  // system frees this one when a process dies. `change` must not be async.
+  const locked = (change) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const lock = new DatabaseSync(`${file}.lock`);
+    try {
+      lock.exec(`PRAGMA busy_timeout = ${LOCK_WAIT_MS}; BEGIN IMMEDIATE`);
+      load();
+      return change();
+    } finally {
+      lock.close();
+    }
+  };
   const save = () => {
     const t = now();
     for (const kind of ["access", "refresh", "used"]) {
       for (const [k, v] of Object.entries(store[kind])) if (v.exp < t) delete store[kind][k];
     }
     pruneClients();
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 1) + "\n", { mode: 0o600 });
     fs.renameSync(tmp, file);
-    seen = mtime();
   };
   const codes = new Map();
   let tries = [];
@@ -192,9 +206,9 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     if (req.method !== "POST") return send(405, null, { allow: "POST" });
     let meta;
     try {
-      meta = JSON.parse(body || "{}");
+      meta = jsonObject(body);
     } catch {
-      return send(400, { error: "invalid_client_metadata", error_description: "the body is not JSON" });
+      return send(400, { error: "invalid_client_metadata", error_description: "the body is not a JSON object" });
     }
     const uris = Array.isArray(meta.redirect_uris) ? meta.redirect_uris : [];
     if (uris.length === 0 || uris.length > 16 || !uris.every(allowedRedirect)) {
@@ -212,8 +226,11 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     }
     const method = ["client_secret_post", "client_secret_basic"].includes(meta.token_endpoint_auth_method) ? meta.token_endpoint_auth_method : "none";
     if (!store.keys.registration) {
-      store.keys.registration = random(32);
-      save();
+      locked(() => {
+        if (store.keys.registration) return;
+        store.keys.registration = random(32);
+        save();
+      });
     }
     const name = String(meta.client_name ?? "a client").slice(0, 80);
     const claims = Buffer.from(JSON.stringify([name, uris, method, now()])).toString("base64url");
@@ -258,7 +275,8 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
 
   async function authorize(req, body, { send, html, redirect, pause }) {
     const params = req.method === "POST" ? Object.fromEntries(new URLSearchParams(body)) : Object.fromEntries(new URL(req.url, "http://local").searchParams);
-    const client = has(store.clients, params.client_id) ? store.clients[params.client_id] : pendingClient(params.client_id);
+    const find = () => (has(store.clients, params.client_id) ? store.clients[params.client_id] : pendingClient(params.client_id));
+    const client = find();
     // With no known client or no known address, the page sends nobody back,
     // because the address could belong to an attacker.
     if (!client) return html(400, "<p>Unknown client. Register it first.</p>");
@@ -287,13 +305,19 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
       log(`refused an approval for ${params.client_id}: wrong secret`);
       return html(401, page(client, params, "That is not the approval secret. Try again."));
     }
-    if (!client.approved && full()) return html(400, "<p>This server holds the most clients that it takes. Remove one with: github-mcp-gemini revoke &lt;id&gt;</p>");
+    const refused = locked(() => {
+      const current = find();
+      if (!current) return "<p>Unknown client. Register it first.</p>";
+      if (!current.approved && full()) return "<p>This server holds the most clients that it takes. Remove one with: github-mcp-gemini revoke &lt;id&gt;</p>";
+      current.approved = true;
+      store.clients[params.client_id] = current;
+      save();
+      return null;
+    });
+    if (refused) return html(400, refused);
     for (const [k, v] of codes) if (v.exp < t) codes.delete(k);
     const code = random(32);
     codes.set(hash(code), { client: params.client_id, redirectUri: params.redirect_uri, challenge: params.code_challenge, exp: t + CODE_MS });
-    client.approved = true;
-    store.clients[params.client_id] = client;
-    save();
     log(`the owner approved the client ${params.client_id} (${client.name})`);
     return back({ code });
   }
@@ -339,27 +363,28 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
     const type = String(req.headers["content-type"] ?? "");
     let params = {};
     try {
-      params = type.includes("application/json") ? JSON.parse(body || "{}") : Object.fromEntries(new URLSearchParams(body));
+      params = type.includes("application/json") ? jsonObject(body) : Object.fromEntries(new URLSearchParams(body));
     } catch {
       return send(400, { error: "invalid_request" });
     }
     const cors = { "access-control-allow-origin": "*" };
+    const { code, reply, wait } = locked(() => grant(req, params));
+    if (wait) await pause(wait);
+    return send(code, reply, cors);
+  }
+
+  function grant(req, params) {
+    const invalid = { code: 400, reply: { error: "invalid_grant" }, wait: 300 };
     const who = clientOf(req, params);
-    if (!who) {
-      await pause(300);
-      return send(401, { error: "invalid_client" }, cors);
-    }
+    if (!who) return { code: 401, reply: { error: "invalid_client" }, wait: 300 };
     if (params.grant_type === "authorization_code") {
       const key = hash(params.code ?? "");
       const row = codes.get(key);
       codes.delete(key);
       const challenge = crypto.createHash("sha256").update(String(params.code_verifier ?? "")).digest("base64url");
-      if (!row || row.exp < now() || row.client !== who.id || row.redirectUri !== params.redirect_uri || !sameText(challenge, row.challenge)) {
-        await pause(300);
-        return send(400, { error: "invalid_grant" }, cors);
-      }
+      if (!row || row.exp < now() || row.client !== who.id || row.redirectUri !== params.redirect_uri || !sameText(challenge, row.challenge)) return invalid;
       log(`gave a token to the client ${who.id}`);
-      return send(200, issue(who.id), cors);
+      return { code: 200, reply: issue(who.id) };
     }
     if (params.grant_type === "refresh_token") {
       const key = hash(params.refresh_token ?? "");
@@ -369,33 +394,30 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
         dropTokens(who.id);
         save();
         log(`a used refresh token came back for ${who.id}: revoked all its tokens`);
-        await pause(300);
-        return send(400, { error: "invalid_grant" }, cors);
+        return invalid;
       }
       const row = has(store.refresh, key) ? store.refresh[key] : null;
-      if (!row || row.exp < now() || row.client !== who.id) {
-        await pause(300);
-        return send(400, { error: "invalid_grant" }, cors);
-      }
+      if (!row || row.exp < now() || row.client !== who.id) return invalid;
       delete store.refresh[key];
       store.used[key] = { client: who.id, exp: row.exp };
-      return send(200, issue(who.id), cors);
+      return { code: 200, reply: issue(who.id) };
     }
-    return send(400, { error: "unsupported_grant_type" }, cors);
+    return { code: 400, reply: { error: "unsupported_grant_type" } };
   }
 
   function revoke(clientId) {
-    load();
-    if (clientId === "all") {
-      for (const k of Object.keys(store)) store[k] = bare();
+    return locked(() => {
+      if (clientId === "all") {
+        for (const k of Object.keys(store)) store[k] = bare();
+        save();
+        return true;
+      }
+      if (!has(store.clients, clientId)) return false;
+      dropTokens(clientId);
+      delete store.clients[clientId];
       save();
       return true;
-    }
-    if (!has(store.clients, clientId)) return false;
-    dropTokens(clientId);
-    delete store.clients[clientId];
-    save();
-    return true;
+    });
   }
 
   function clients() {

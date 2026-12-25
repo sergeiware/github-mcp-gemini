@@ -8,7 +8,7 @@
     "github-mcp": "bin/github-mcp.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "files": [
     "bin",

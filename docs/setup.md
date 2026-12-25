@@ -4,7 +4,7 @@ This guide walks through configuring `github-mcp-gemini`, exposing it over HTTPS
 
 ## 1. Prerequisites
 
-- Node.js 22 or newer (`node --version`).
+- Node.js 22.13 or newer (`node --version`).
 - A public HTTPS URL that routes to the server (for example a Cloudflare Tunnel, reverse proxy, or Vercel deployment).
 - GitHub credentials for the repositories you want Gemini to access:
   - **Recommended: GitHub App** (per-repository installation scope, automatic GitHub-verified commits via GraphQL `createCommitOnBranch`, short-lived 1-hour installation tokens).
