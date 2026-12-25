@@ -11,7 +11,6 @@ import { ToolError } from "../rpc.mjs";
 import { seg, filePath } from "../github.mjs";
 import { ALWAYS, OWNER, REPO, REF, PER_PAGE, str, int, bool, day } from "./common.mjs";
 import { formatFiles } from "./diff.mjs";
-import { isAllowedDocPath, isDocsOnlyRepo } from "../docs-only.mjs";
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
@@ -56,7 +55,7 @@ function splitMessage(message) {
 }
 
 export function gitTools(ctx) {
-  const { gh, policy, verifyCommits, protectDefaultBranch, allowForcePush, docsOnlyDefaultBranchRepos = [], target, resolve } = ctx;
+  const { gh, policy, verifyCommits, protectDefaultBranch, allowForcePush, target, resolve } = ctx;
   const refPath = (base, branch) => `${base}/git/refs/heads/${filePath(branch)}`;
 
   // The SHA at the tip of a branch, or null when there is no such branch.
@@ -75,19 +74,10 @@ export function gitTools(ctx) {
     if (policy.isProtected(branch)) throw new ToolError(`${branch} is a protected branch on this server: ${what} is not allowed. The owner sets PROTECTED_BRANCHES.`);
   }
 
-  async function guardWriteBranch(base, branch, what, signal, { owner = "", repo = "", paths = null, allowDocsOnDefault = false } = {}) {
+  async function guardWriteBranch(base, branch, what, signal) {
     guard(branch, what);
-    const docsOnly = owner && repo && isDocsOnlyRepo(owner, repo, docsOnlyDefaultBranchRepos);
-    if (protectDefaultBranch || docsOnly) {
-      const info = await gh.get(base, { signal });
-      if (info.default_branch === branch) {
-        if (protectDefaultBranch) {
-          throw new ToolError(`${branch} is the default branch of the repository: ${what} is not allowed. Create a feature branch and open a pull request instead.`);
-        }
-        if (!allowDocsOnDefault || !Array.isArray(paths) || paths.length === 0 || !paths.every((p) => isAllowedDocPath(p))) {
-          throw new ToolError(`${branch} is the default branch of a docs-only repository: ${what} is allowed only for documentation files. Create a feature branch and open a pull request instead.`);
-        }
-      }
+    if (protectDefaultBranch && (await gh.get(base, { signal })).default_branch === branch) {
+      throw new ToolError(`${branch} is the default branch of the repository: ${what} is not allowed. Create a feature branch and open a pull request instead.`);
     }
   }
 
@@ -309,7 +299,7 @@ export function gitTools(ctx) {
       const expected = str(args, "expected_head_sha", { max: 40 });
       const createFrom = str(args, "create_from", { max: 250 });
       const files = parseFiles(args.files);
-      await guardWriteBranch(base, branch, "a direct commit", signal, { owner, repo, paths: files.map((f) => f.path), allowDocsOnDefault: true });
+      await guardWriteBranch(base, branch, "a direct commit", signal);
       return writeCommit({ base, owner, repo, branch, message, files, createFrom, expected, signal });
     },
   });
@@ -356,7 +346,7 @@ export function gitTools(ctx) {
       const expected = str(args, "expected_head_sha", { max: 40 });
       const createFrom = str(args, "create_from", { max: 250 });
       const patches = parsePatches(args.patches);
-      await guardWriteBranch(base, branch, "a direct patch", signal, { owner, repo, paths: patches.map((p) => p.path), allowDocsOnDefault: true });
+      await guardWriteBranch(base, branch, "a direct patch", signal);
 
       let tip = await head(base, branch, signal);
       if (tip?.empty) throw new ToolError("The repository is empty: there are no existing files to patch.");
@@ -426,12 +416,12 @@ export function gitTools(ctx) {
     annotations: DESTRUCTIVE,
     write: true,
     async run(args, { signal }) {
-      const { owner, repo, base } = target(args);
+      const { base } = target(args);
       const branch = branchName(args, "branch");
       if (!allowForcePush) {
         throw new ToolError("Force updates (reset_branch) are disabled on this server. The owner sets ALLOW_FORCE_PUSH=1 to allow them.");
       }
-      await guardWriteBranch(base, branch, "a force update", signal, { owner, repo, allowDocsOnDefault: false });
+      await guardWriteBranch(base, branch, "a force update", signal);
       const before = await head(base, branch, signal);
       if (!before || before.empty) throw new ToolError(`No branch ${branch}.`);
       const to = str(args, "to", { required: true, max: 250 });

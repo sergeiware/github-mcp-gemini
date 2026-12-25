@@ -62,7 +62,7 @@ Write (9, removed when `READ_ONLY=1`):
 | `reset_branch` | Force-moves a branch (blocked on `PROTECTED_BRANCHES`); returns previous SHA. |
 | `delete_branch` | Deletes a non-default branch (blocked on `PROTECTED_BRANCHES`); returns previous SHA. |
 | `create_or_update_pull_request` | Opens, edits, closes, or reopens a pull request. |
-| `merge_pull_request` | Merges with merge, squash, or rebase, optionally checking expected head SHA. |
+| `merge_pull_request` | Merges with merge, squash, or rebase, pinned to the expected head SHA, or to the current head when none is given. |
 | `create_or_update_issue` | Opens or edits an issue. |
 | `add_comment` | Comments on an issue or pull request. |
 
