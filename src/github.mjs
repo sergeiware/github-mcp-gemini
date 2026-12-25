@@ -54,13 +54,14 @@ export function createGitHubAppAuth({ appId, installationId, privateKey, apiUrl 
   const base = apiUrl.replace(/\/+$/, "");
   let cached = null;
   let expiresAt = 0;
+  let login = null;
 
-  async function getToken({ signal } = {}) {
-    if (cached && now() + REFRESH_MARGIN_MS < expiresAt) return cached;
+  // A call that the App itself makes, with its JWT.
+  async function asApp(method, path, what, signal) {
     const jwt = signAppJwt({ appId, privateKey, now });
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-    const res = await fetch(`${base}/app/installations/${encodeURIComponent(String(installationId))}/access_tokens`, {
-      method: "POST",
+    const res = await fetch(`${base}/app/installations/${encodeURIComponent(String(installationId))}${path}`, {
+      method,
       headers: {
         accept: "application/vnd.github+json",
         authorization: `Bearer ${jwt}`,
@@ -77,33 +78,69 @@ export function createGitHubAppAuth({ appId, installationId, privateKey, apiUrl 
       } catch {
         // No JSON body.
       }
-      throw new GitHubError(res.status, message, "GitHub App installation token exchange failed");
+      throw new GitHubError(res.status, message, `GitHub App installation ${what} failed`);
     }
-    const data = await res.json();
+    return res.json();
+  }
+
+  async function getToken({ signal } = {}) {
+    if (cached && now() + REFRESH_MARGIN_MS < expiresAt) return cached;
+    const data = await asApp("POST", "/access_tokens", "token exchange", signal);
     if (!data?.token) throw new GitHubError(502, "GitHub returned no installation token");
     cached = data.token;
     expiresAt = data.expires_at ? Date.parse(data.expires_at) : now() + 55 * 60_000;
     return cached;
   }
 
-  return { getToken };
+  // The account that the installation belongs to, in lower case.
+  async function account({ signal } = {}) {
+    login ??= (await asApp("GET", "", "lookup", signal)).account.login.toLowerCase();
+    return login;
+  }
+
+  return { id: String(installationId), getToken, account };
 }
 
-// `fetch` can be replaced, for tests. Accepts either a static `token` or an
-// async `getToken` provider (for GitHub App installation tokens).
-export function createGitHub({ token, getToken, apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
-  const loadAuth = getToken
-    ? getToken
-    : async () => {
-        if (typeof token !== "string" || token.trim() === "") throw new Error("no GitHub token");
-        return token;
-      };
-  if (!getToken && (typeof token !== "string" || token.trim() === "")) throw new Error("no GitHub token");
+// `fetch` can be replaced, for tests. Accepts either a static `token` or a
+// list of `installations` (from createGitHubAppAuth), one for each account.
+export function createGitHub({ token, installations, apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
+  if (!installations && (typeof token !== "string" || token.trim() === "")) throw new Error("no GitHub token");
+  const auths = installations ?? [{ id: "token", getToken: async () => token }];
   const base = apiUrl.replace(/\/+$/, "");
 
+  // The installations to use for an owner: its own first, then the others.
+  async function authsFor(owner, signal) {
+    if (auths.length === 1 || !owner) return auths;
+    const names = await Promise.all(auths.map((a) => a.account({ signal }).catch(() => null)));
+    const own = names.indexOf(String(owner).toLowerCase());
+    return own < 1 ? auths : [auths[own], ...auths.filter((_, i) => i !== own)];
+  }
+
+  // A repository that moved between accounts keeps its old name as a redirect,
+  // which only the new account's token can follow. So a 404 tries the next one.
+  async function tryEach(list, run) {
+    let missing;
+    for (const auth of list) {
+      try {
+        return await run(auth);
+      } catch (e) {
+        if (e.status !== 404 && !e.notFound) throw e;
+        missing ??= e;
+      }
+    }
+    throw missing;
+  }
+
   // Returns { status, headers, data }. `data` is JSON, text, or a Buffer.
-  async function request(method, path, { query, body, accept = "application/vnd.github+json", as = "json", signal } = {}) {
-    const activeToken = await loadAuth({ signal });
+  // `installation` (from `installations`) skips the choice by owner.
+  async function request(method, path, { installation, signal, ...opts } = {}) {
+    if (installation) return send(installation, method, path, { signal, ...opts });
+    const owner = /^\/repos\/([^/]+)\//.exec(path)?.[1];
+    return tryEach(owner ? await authsFor(owner, signal) : auths.slice(0, 1), (auth) => send(auth, method, path, { signal, ...opts }));
+  }
+
+  async function send(auth, method, path, { query, body, accept = "application/vnd.github+json", as = "json", signal } = {}) {
+    const activeToken = await auth.getToken({ signal });
     const url = new URL(base + path);
     for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -144,18 +181,20 @@ export function createGitHub({ token, getToken, apiUrl = "https://api.github.com
     return { status: res.status, headers: res.headers, data };
   }
 
-  async function graphql(query, variables = {}, { signal } = {}) {
-    const r = await request("POST", "/graphql", { body: { query, variables }, signal });
-    if (Array.isArray(r.data?.errors) && r.data.errors.length) {
-      const msg = r.data.errors.map((e) => e.message).filter(Boolean).join("; ") || "GraphQL error";
-      throw new GitHubError(422, msg);
-    }
-    return r.data?.data ?? null;
+  async function graphql(query, variables = {}, { owner, signal } = {}) {
+    return tryEach(await authsFor(owner, signal), async (installation) => {
+      const r = await request("POST", "/graphql", { body: { query, variables }, installation, signal });
+      if (Array.isArray(r.data?.errors) && r.data.errors.length) {
+        const msg = r.data.errors.map((e) => e.message).filter(Boolean).join("; ") || "GraphQL error";
+        throw Object.assign(new GitHubError(422, msg), { notFound: r.data.errors.every((e) => e.type === "NOT_FOUND") });
+      }
+      return r.data?.data ?? null;
+    });
   }
 
   const get = (path, opts) => request("GET", path, opts).then((r) => r.data);
 
-  return { request, get, graphql, token: () => loadAuth({}) };
+  return { request, get, graphql, installations: auths, authsFor, tokenFor: async (owner) => (await authsFor(owner))[0].getToken() };
 }
 
 // One part of a path, for a URL. A path of a file keeps its slashes.

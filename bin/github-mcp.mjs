@@ -42,7 +42,7 @@ async function main([cmd, ...rest]) {
     const oauth = oauthOf(config);
     const running = await serveHttp({ server, adminToken: config.adminToken, oauth, route: config.route, host: config.host, port: config.port, log });
     log(`github-mcp-gemini ${packageVersion()} listens on http://${config.host}:${running.port}${config.route} for ${config.publicUrl}`);
-    log(`${tools.length} tools${config.readOnly ? " (read-only)" : ""}${config.adminTools && !config.readOnly ? " (with settings tools)" : ""}${config.verifyCommits ? " (verified commits)" : ""}. Auth: ${config.githubApp ? "GitHub App" : "PAT"}. Protected branches: ${config.protectedBranches.join(", ") || "none"}`);
+    log(`${tools.length} tools${config.readOnly ? " (read-only)" : ""}${config.adminTools && !config.readOnly ? " (with settings tools)" : ""}${config.verifyCommits ? " (verified commits)" : ""}. Auth: ${config.githubApps ? "GitHub App" : "PAT"}. Protected branches: ${config.protectedBranches.join(", ") || "none"}`);
     if (config.approvalSecretFile) log(`approval secret: in ${config.approvalSecretFile}`);
     const stop = () => running.close().then(() => process.exit(0));
     process.on("SIGTERM", stop);
@@ -52,11 +52,13 @@ async function main([cmd, ...rest]) {
 
   if (cmd === "check") {
     const { gh, tools } = createApp({ config });
-    if (config.githubApp) {
-      const r = await gh.request("GET", "/installation/repositories", { query: { per_page: 5 } });
-      console.log(`Auth mode: GitHub App (app ${config.githubApp.appId}, installation ${config.githubApp.installationId})`);
-      console.log(`Accessible repositories: ${r.data.total_count ?? r.data.repositories?.length ?? 0}`);
-      console.log(`Rate limit left: ${r.headers.get("x-ratelimit-remaining")} of ${r.headers.get("x-ratelimit-limit")}`);
+    if (config.githubApps) {
+      for (const installation of gh.installations) {
+        const r = await gh.request("GET", "/installation/repositories", { query: { per_page: 5 }, installation });
+        console.log(`Auth mode: GitHub App (installation ${installation.id} on ${await installation.account()})`);
+        console.log(`Accessible repositories: ${r.data.total_count ?? r.data.repositories?.length ?? 0}`);
+        console.log(`Rate limit left: ${r.headers.get("x-ratelimit-remaining")} of ${r.headers.get("x-ratelimit-limit")}`);
+      }
     } else {
       const r = await gh.request("GET", "/user");
       console.log(`GitHub user: ${r.data.login}`);

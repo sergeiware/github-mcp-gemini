@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "../src/app.mjs";
+import { loadConfig } from "../src/config.mjs";
 import { fakeGitHub, config } from "./fake-github.mjs";
 
 const R = "/repos/alice/app";
@@ -138,6 +139,7 @@ test("delete_branch gives the SHA to make the branch again", async () => {
 test("a pull request opens into the default branch, and a failed merge says why", async () => {
   const { call, bodyOf } = setup(base({
     [`POST ${R}/pulls`]: json({ number: 7, draft: false, html_url: "https://github.com/alice/app/pull/7" }, 201),
+    [`GET ${R}/pulls/7`]: json({ number: 7, base: { ref: "main" }, head: { sha: TIP } }),
     [`PUT ${R}/pulls/7/merge`]: json({ message: "Pull Request is not mergeable" }, 405),
     [`PUT ${R}/pulls/8/merge`]: json({ sha: "9".repeat(40), merged: true, message: "Pull Request successfully merged" }),
   }));
@@ -149,6 +151,69 @@ test("a pull request opens into the default branch, and a failed merge says why"
   assert.match(ok.content[0].text, /Merged pull request #8 with squash/);
 });
 
+test("a code pull request into the default branch merges, pinned to the head that was read", async () => {
+  const gh = fakeGitHub(base({
+    [`GET ${R}/pulls/10`]: json({ number: 10, base: { ref: "main" }, head: { sha: TIP } }),
+    [`PUT ${R}/pulls/10/merge`]: json({ sha: "9".repeat(40), message: "ok" }),
+  }));
+  const env = { PUBLIC_URL: "https://mcp.test/mcp", GITHUB_TOKEN: "test", APPROVAL_SECRET: "test", GITHUB_API_URL: "https://api.github.test" };
+  const { server } = createApp({ config: loadConfig(env), fetch: gh.fetch });
+  const merge = (args) => server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "merge_pull_request", arguments: { owner: "alice", repo: "app", number: 10, ...args } } });
+  const sent = () => JSON.parse(gh.calls.filter((c) => c.key === `PUT ${R}/pulls/10/merge`).at(-1).init.body).sha;
+  assert.match((await merge({})).result.content[0].text, /Merged pull request #10/);
+  assert.equal(sent(), TIP);
+  assert.match((await merge({ expected_head_sha: "d".repeat(40) })).result.content[0].text, /Merged pull request #10/);
+  assert.equal(sent(), "d".repeat(40));
+});
+
+test("a merge names the checks on its head that are red or still running, and never fails on them", async () => {
+  const merge = async (checks) => {
+    const { call, gh } = setup(base({
+      [`GET ${R}/pulls/12`]: json({ number: 12, head: { sha: TIP } }),
+      [`PUT ${R}/pulls/12/merge`]: json({ sha: "9".repeat(40), message: "ok" }),
+      ...checks,
+    }));
+    const r = await call("merge_pull_request", { number: 12 });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.match(r.content[0].text, /^Merged pull request #12/);
+    const keys = gh.calls.map((c) => c.key);
+    assert.ok(keys.indexOf(`PUT ${R}/pulls/12/merge`) < keys.indexOf(`GET ${R}/commits/${TIP}/check-runs`), "the merge does not wait for the checks");
+    return r.content[0].text;
+  };
+  const runs = (check_runs) => ({ [`GET ${R}/commits/${TIP}/check-runs`]: json({ total_count: check_runs.length, check_runs }) });
+  const statuses = (list) => ({ [`GET ${R}/commits/${TIP}/status`]: json({ statuses: list }) });
+
+  const mixed = await merge({
+    ...runs([
+      { name: "unit", status: "completed", conclusion: "failure" },
+      { name: "lint", status: "completed", conclusion: "success" },
+      { name: "docs", status: "completed", conclusion: "skipped" },
+      { name: "e2e", status: "in_progress", conclusion: null },
+    ]),
+    ...statuses([{ context: "deploy", state: "error" }, { context: "scan", state: "pending" }, { context: "cla", state: "success" }]),
+  });
+  assert.match(mixed, /Red checks on the merged head: unit, deploy\./);
+  assert.match(mixed, /Still running: e2e, scan\./);
+  assert.doesNotMatch(mixed, /lint|docs|cla/);
+
+  const green = await merge({ ...runs([{ name: "unit", status: "completed", conclusion: "success" }]), ...statuses([]) });
+  assert.doesNotMatch(green, /check|running/i);
+
+  const denied = json({ message: "Resource not accessible by integration" }, 403);
+  const unread = await merge({ [`GET ${R}/commits/${TIP}/check-runs`]: denied, [`GET ${R}/commits/${TIP}/status`]: denied });
+  assert.match(unread, /The checks could not be read/);
+  await merge({ [`GET ${R}/commits/${TIP}/check-runs`]: json("not the expected shape"), ...statuses(null) });
+});
+
+test("a head that moved before the merge stops it", async () => {
+  const { call } = setup(base({
+    [`GET ${R}/pulls/11`]: json({ number: 11, base: { ref: "main" }, head: { sha: TIP } }),
+    [`PUT ${R}/pulls/11/merge`]: json({ message: "Head branch was modified" }, 409),
+  }));
+  const r = await call("merge_pull_request", { number: 11 });
+  assert.match(r.content[0].text, new RegExp(`The head of #11 is not ${TIP}: the branch changed`));
+});
+
 test("READ_ONLY leaves no tool that writes", async () => {
   const { server } = createApp({ config: config({ readOnly: true }), fetch: fakeGitHub({}).fetch });
   const r = await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" });
@@ -158,7 +223,7 @@ test("READ_ONLY leaves no tool that writes", async () => {
 });
 
 test("an error result says plainly that the call failed, and enums take any case", async () => {
-  const { call } = setup(base({ [`PUT ${R}/pulls/9/merge`]: json({ sha: "9".repeat(40), message: "ok" }) }));
+  const { call } = setup(base({ [`GET ${R}/pulls/9`]: json({ number: 9, head: { sha: TIP } }), [`PUT ${R}/pulls/9/merge`]: json({ sha: "9".repeat(40), message: "ok" }) }));
   const bad = await call("merge_pull_request", { number: 9, method: "fast-forward" });
   assert.match(bad.content[0].text, /^ERROR: the call failed\. Tell the user that it failed/);
   assert.equal(bad._reason, undefined);

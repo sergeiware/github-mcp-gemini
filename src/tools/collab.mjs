@@ -8,20 +8,48 @@ import { ToolError } from "../rpc.mjs";
 import { ALWAYS, OWNER, REPO, PER_PAGE, str, int, bool, list, oneOf, day } from "./common.mjs";
 import { formatFiles } from "./diff.mjs";
 import { branchName } from "./git.mjs";
-import { filePath } from "../github.mjs";
-import { DOCS_ONLY_REFUSAL, checkPrFiles, isDocsOnlyRepo } from "../docs-only.mjs";
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const ACT = "To change the repository, always call this tool, and never say that a change is done before the tool confirms it.";
 const BODY_CHARS = 6_000;
+const CHECKS_MS = 5_000;
 const NUMBER = { type: "integer", description: "The number of the pull request or issue." };
 
 const who = (u) => u?.login ?? "?";
 const cut = (t, n = BODY_CHARS) => (!t ? "(empty)" : t.length > n ? `${t.slice(0, n)}\n[cut: ${t.length - n} more characters]` : t);
 
+// The checks on a merged head that are red or still running, as text for the
+// answer. The merge is done by then, so nothing here throws.
+async function checksNote(gh, base, sha, signal) {
+  const limit = AbortSignal.any([AbortSignal.timeout(CHECKS_MS), ...(signal ? [signal] : [])]);
+  const red = [];
+  const running = [];
+  const read = await Promise.allSettled([
+    gh.get(`${base}/commits/${sha}/check-runs`, { query: { per_page: 100 }, signal: limit }).then((r) => {
+      for (const c of r.check_runs) {
+        if (c.status !== "completed") running.push(c.name);
+        else if (!["success", "neutral", "skipped"].includes(c.conclusion)) red.push(c.name);
+      }
+      if (r.total_count > r.check_runs.length) throw new Error("more checks than one page");
+    }),
+    gh.get(`${base}/commits/${sha}/status`, { query: { per_page: 100 }, signal: limit }).then((r) => {
+      for (const c of r.statuses) {
+        if (c.state === "pending") running.push(c.context);
+        else if (c.state !== "success") red.push(c.context);
+      }
+    }),
+  ]);
+  const failed = read.filter((x) => x.status === "rejected").length;
+  return [
+    red.length ? `\nRed checks on the merged head: ${red.join(", ")}.` : "",
+    running.length ? `\nStill running: ${running.join(", ")}.` : "",
+    failed === read.length ? "\nThe checks could not be read, so their state is unknown." : failed ? "\nSome checks could not be read." : "",
+  ].join("");
+}
+
 export function collabTools(ctx) {
-  const { gh, target, docsOnlyDefaultBranchRepos = [], docsOnlyMergeLabel = "needs-harness-review" } = ctx;
+  const { gh, target } = ctx;
   const tools = [];
 
   tools.push({
@@ -104,7 +132,7 @@ export function collabTools(ctx) {
     name: "create_or_update_pull_request",
     title: "Create or update a pull request",
     description:
-      "Without number: opens a pull request from head into base (base defaults to the default branch). " +
+      "Without number: opens a pull request from head into base (base defaults to the default branch). To land it, call merge_pull_request next. " +
       `With number: changes the title, the description, the base, or closes or reopens it. ${ACT}`,
     inputSchema: {
       type: "object",
@@ -148,8 +176,8 @@ export function collabTools(ctx) {
     name: "merge_pull_request",
     title: "Merge a pull request",
     description:
-      'Merges a pull request into its base branch, with method "merge", "squash" or "rebase". ' +
-      `Give expected_head_sha (from get_pull_request) so that nothing merges if the branch changed after you read it. ${ACT}`,
+      'Merges a pull request into its base branch, with method "merge", "squash" or "rebase". This is how a change reaches the default branch. ' +
+      `Give expected_head_sha (from get_pull_request) so that nothing merges if the branch changed after you read it. The answer names the checks that are red or still running; they do not stop the merge. ${ACT}`,
     inputSchema: {
       type: "object",
       properties: {
@@ -157,7 +185,7 @@ export function collabTools(ctx) {
         repo: REPO,
         number: NUMBER,
         method: { type: "string", enum: ["merge", "squash", "rebase"], description: 'Default "merge".' },
-        expected_head_sha: { type: "string", description: "The head SHA that you reviewed. If the pull request has another head, nothing merges." },
+        expected_head_sha: { type: "string", description: "The head SHA that you reviewed. If the pull request has another head, nothing merges. Empty: the head at the time of the call." },
         commit_title: { type: "string", description: "Optional title of the merge or squash commit." },
         commit_message: { type: "string", description: "Optional message of the merge or squash commit." },
       },
@@ -166,7 +194,7 @@ export function collabTools(ctx) {
     annotations: { ...WRITE, destructiveHint: true },
     write: true,
     async run(args, { signal }) {
-      const { owner, repo, base } = target(args);
+      const { base } = target(args);
       const n = int(args, "number");
       if (n === undefined) throw new ToolError('"number" is required');
       const body = {
@@ -177,55 +205,18 @@ export function collabTools(ctx) {
       };
       for (const k of Object.keys(body)) if (body[k] === undefined) delete body[k];
 
-      if (isDocsOnlyRepo(owner, repo, docsOnlyDefaultBranchRepos)) {
-        const [repoInfo, pr] = await Promise.all([
-          gh.get(base, { signal }),
-          gh.get(`${base}/pulls/${n}`, { signal }),
-        ]);
-        if (pr.base?.ref === repoInfo.default_branch) {
-          const headSha = pr.head?.sha;
-          if (!headSha) throw new ToolError(`Pull request #${n} has no head SHA; cannot verify before merge.`);
-          if (body.sha && body.sha.toLowerCase() !== headSha.toLowerCase()) {
-            throw new ToolError(`The head of #${n} is not ${body.sha}: the branch changed. Read the pull request again.`);
-          }
-          const files = [];
-          for (let page = 1; page <= 30; page++) {
-            const batch = await gh.get(`${base}/pulls/${n}/files`, { query: { per_page: 100, page }, signal });
-            if (!Array.isArray(batch) || batch.length === 0) break;
-            files.push(...batch);
-            if (batch.length < 100) break;
-          }
-          const symlinkPaths = new Set();
-          const tree = await gh.get(`${base}/git/trees/${headSha}`, { query: { recursive: "1" }, signal });
-          for (const entry of tree?.tree ?? []) {
-            if (entry?.mode === "120000" && entry.path) symlinkPaths.add(entry.path);
-          }
-          if (tree?.truncated) {
-            for (const f of files) {
-              if (f.status === "removed" || !f.filename) continue;
-              const entry = await gh.get(`${base}/contents/${filePath(f.filename)}`, { query: { ref: headSha }, signal });
-              if (!entry || Array.isArray(entry) || entry.type === "symlink") symlinkPaths.add(f.filename);
-            }
-          }
-          const verdict = checkPrFiles(files, symlinkPaths);
-          if (!verdict.ok) {
-            if (docsOnlyMergeLabel) {
-              await gh.request("POST", `${base}/issues/${n}/labels`, { body: { labels: [docsOnlyMergeLabel] }, signal }).catch(() => {});
-            }
-            return DOCS_ONLY_REFUSAL;
-          }
-          body.sha = headSha;
-        }
-      }
+      body.sha ??= (await gh.get(`${base}/pulls/${n}`, { signal })).head.sha;
 
+      let merged;
       try {
         const r = (await gh.request("PUT", `${base}/pulls/${n}/merge`, { body, signal })).data;
-        return `Merged pull request #${n} with ${body.merge_method}: ${r.sha}. ${r.message ?? ""}`.trim();
+        merged = `Merged pull request #${n} with ${body.merge_method}: ${r.sha}. ${r.message ?? ""}`.trim();
       } catch (e) {
         if (e.status === 405) throw new ToolError(`GitHub did not merge #${n}: ${e.message}. Check get_pull_request for conflicts, failed checks or required reviews.`);
         if (e.status === 409) throw new ToolError(`The head of #${n} is not ${body.sha}: the branch changed. Read the pull request again.`);
         throw e;
       }
+      return merged + (await checksNote(gh, base, body.sha, signal));
     },
   });
 

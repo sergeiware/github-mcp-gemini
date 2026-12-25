@@ -289,7 +289,7 @@ test("GitHub App JWT signing, installation token caching, and loadConfig validat
     DATA_DIR: dir,
   });
   assert.equal(cfg.verifyCommits, true);
-  assert.equal(cfg.githubApp.appId, "12345");
+  assert.equal(cfg.githubApps[0].appId, "12345");
 
   assert.throws(
     () =>

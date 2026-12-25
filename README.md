@@ -62,7 +62,7 @@ Write (9, removed when `READ_ONLY=1`):
 | `reset_branch` | Force-moves a branch (blocked on `PROTECTED_BRANCHES`); returns previous SHA. |
 | `delete_branch` | Deletes a non-default branch (blocked on `PROTECTED_BRANCHES`); returns previous SHA. |
 | `create_or_update_pull_request` | Opens, edits, closes, or reopens a pull request. |
-| `merge_pull_request` | Merges with merge, squash, or rebase, optionally checking expected head SHA. |
+| `merge_pull_request` | Merges with merge, squash, or rebase, pinned to the expected head SHA, or to the current head when none is given. |
 | `create_or_update_issue` | Opens or edits an issue. |
 | `add_comment` | Comments on an issue or pull request. |
 
@@ -103,6 +103,7 @@ node scripts/gemini-allow-tools.mjs --connector GitHub --cdp-url http://127.0.0.
 |---|---|---|
 | `PUBLIC_URL` | Yes | Public HTTPS URL of the MCP endpoint (e.g. `https://host.example/mcp`). |
 | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | App auth | Private GitHub App credentials (recommended; key file must be mode `600`). |
+| `GITHUB_APP_2_ID`, `GITHUB_APP_2_INSTALLATION_ID`, `GITHUB_APP_2_PRIVATE_KEY_FILE` | No | A second private App, for repositories of another account. Continue with `GITHUB_APP_3_…`. A private App installs only on the account that owns it. |
 | `GITHUB_TOKEN_FILE` or `GITHUB_TOKEN` | PAT auth | Fine-grained GitHub PAT (file mode `600` recommended). |
 | `VERIFY_COMMITS` | No | `1` to commit via GraphQL `createCommitOnBranch` for GitHub-verified commits (default `1` for App auth, `0` for PAT). |
 | `PROTECTED_BRANCHES` | No | Comma-separated branch patterns protected from force-reset and delete (e.g. `main,release/*`). |

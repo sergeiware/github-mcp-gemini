@@ -24,10 +24,11 @@ export function instructions({ readOnly, adminTools: admin }) {
   return (
     "This server gives access to GitHub: repositories, files, code search, issues and pull requests. " +
     "The code and the issues change all the time: always call a tool to get them, and never answer from memory or from an earlier chat. " +
+    (readOnly ? "" : "To change a repository: commit to a new branch, open a pull request, then merge it with merge_pull_request. Do not commit to the default branch. ") +
     "Start with list_repos to find a repository, then get_repo_overview. Read code with get_tree and read_files. " +
     (readOnly
       ? "This server is read-only."
-      : "To change code: read the files first, use patch_files for targeted edits or commit_files for full files (all files of one change in one commit), then open a pull request or merge, as the user asks. " +
+      : "Read the files before you change them. Use patch_files for targeted edits or commit_files for full files (all files of one change in one commit). " +
         "Never say that a change is done before a tool confirms it, and give the user the link from the result." +
         (admin ? " To change visibility, archive or the default branch, ask the user first, then call update_repo_settings with confirm." : ""))
   );
@@ -35,9 +36,9 @@ export function instructions({ readOnly, adminTools: admin }) {
 
 export function createApp({ config, fetch = globalThis.fetch }) {
   const userAgent = `github-mcp-gemini/${packageVersion()}`;
-  const gh = config.githubApp
+  const gh = config.githubApps
     ? createGitHub({
-        getToken: createGitHubAppAuth({ ...config.githubApp, apiUrl: config.githubApiUrl, fetch, userAgent }).getToken,
+        installations: config.githubApps.map((app) => createGitHubAppAuth({ ...app, apiUrl: config.githubApiUrl, fetch, userAgent })),
         apiUrl: config.githubApiUrl,
         fetch,
         userAgent,
@@ -47,14 +48,12 @@ export function createApp({ config, fetch = globalThis.fetch }) {
   const ctx = toolContext({
     gh,
     policy,
-    appAuth: Boolean(config.githubApp),
+    appAuth: Boolean(config.githubApps),
     verifyCommits: Boolean(config.verifyCommits),
     protectDefaultBranch: Boolean(config.protectDefaultBranch),
     allowForcePush: config.allowForcePush !== false,
-    docsOnlyDefaultBranchRepos: config.docsOnlyDefaultBranchRepos || [],
-    docsOnlyMergeLabel: config.docsOnlyMergeLabel || "needs-harness-review",
   });
-  ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, getToken: gh.token });
+  ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, tokenFor: gh.tokenFor });
   const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...adminTools(ctx)];
   // Settings tools need ADMIN_TOOLS on, and READ_ONLY removes every write.
   const tools = all.filter((t) => (!t.admin || config.adminTools) && (!t.write || !config.readOnly));

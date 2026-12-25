@@ -7,8 +7,8 @@ This guide walks through configuring `github-mcp-gemini`, exposing it over HTTPS
 - Node.js 22.13 or newer (`node --version`).
 - A public HTTPS URL that routes to the server (for example a Cloudflare Tunnel, reverse proxy, or Vercel deployment).
 - GitHub credentials for the repositories you want Gemini to access:
-  - **Recommended: GitHub App** (per-repository installation scope, automatic GitHub-verified commits via GraphQL `createCommitOnBranch`, short-lived 1-hour installation tokens).
-  - **Alternative: Fine-grained personal access token** (scoped to selected repositories; set `VERIFY_COMMITS=1` to use GraphQL `createCommitOnBranch`).
+  - **Recommended: GitHub App** (installed on all your repositories, automatic GitHub-verified commits via GraphQL `createCommitOnBranch`, short-lived 1-hour installation tokens).
+  - **Alternative: Fine-grained personal access token** (set `VERIFY_COMMITS=1` to use GraphQL `createCommitOnBranch`).
 
 ## 2. Create GitHub credentials
 
@@ -23,7 +23,7 @@ This guide walks through configuring `github-mcp-gemini`, exposing it over HTTPS
    - **Metadata**: Read-only
 4. Under **Where can this GitHub App be installed?**, choose **Only on this account**, then create the app.
 5. Note the **App ID** and generate a private key (`.pem` file).
-6. Click **Install App**, select **Only select repositories**, pick the repositories Gemini should reach, and note the numeric **Installation ID** from the URL (`.../installations/<id>`).
+6. Click **Install App**, select **All repositories** so that new repositories appear without another step, and note the numeric **Installation ID** from the URL (`.../installations/<id>`).
 7. Save the private key with mode `600`:
 
 ```bash
@@ -35,7 +35,7 @@ chmod 600 ~/.github-mcp-gemini/github-app.pem
 ### Option B: Fine-grained PAT
 
 1. Open GitHub Settings -> Developer settings -> Personal access tokens -> **Fine-grained tokens** -> **Generate new token**.
-2. Restrict **Repository access** to **Only select repositories**.
+2. Set **Repository access** to **All repositories**.
 3. Grant **Contents** (Read and write), **Pull requests** (Read and write), **Issues** (Read and write), and **Metadata** (Read-only).
 4. Save the token with mode `600`:
 
@@ -65,6 +65,10 @@ DATA_DIR=~/.github-mcp-gemini
 GITHUB_APP_ID=123456
 GITHUB_APP_INSTALLATION_ID=78901234
 GITHUB_APP_PRIVATE_KEY_FILE=~/.github-mcp-gemini/github-app.pem
+# Another account: create a private App there too, and add its values.
+# GITHUB_APP_2_ID=234567
+# GITHUB_APP_2_INSTALLATION_ID=89012345
+# GITHUB_APP_2_PRIVATE_KEY_FILE=~/.github-mcp-gemini/github-app-2.pem
 
 # Option B: Fine-grained PAT (uncomment instead of App vars above)
 # GITHUB_TOKEN_FILE=~/.github-mcp-gemini/github.token
