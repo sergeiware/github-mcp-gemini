@@ -65,6 +65,10 @@ DATA_DIR=~/.github-mcp-gemini
 GITHUB_APP_ID=123456
 GITHUB_APP_INSTALLATION_ID=78901234
 GITHUB_APP_PRIVATE_KEY_FILE=~/.github-mcp-gemini/github-app.pem
+# Another account: create a private App there too, and add its values.
+# GITHUB_APP_2_ID=234567
+# GITHUB_APP_2_INSTALLATION_ID=89012345
+# GITHUB_APP_2_PRIVATE_KEY_FILE=~/.github-mcp-gemini/github-app-2.pem
 
 # Option B: Fine-grained PAT (uncomment instead of App vars above)
 # GITHUB_TOKEN_FILE=~/.github-mcp-gemini/github.token

@@ -103,6 +103,7 @@ node scripts/gemini-allow-tools.mjs --connector GitHub --cdp-url http://127.0.0.
 |---|---|---|
 | `PUBLIC_URL` | Yes | Public HTTPS URL of the MCP endpoint (e.g. `https://host.example/mcp`). |
 | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | App auth | Private GitHub App credentials (recommended; key file must be mode `600`). |
+| `GITHUB_APP_2_ID`, `GITHUB_APP_2_INSTALLATION_ID`, `GITHUB_APP_2_PRIVATE_KEY_FILE` | No | A second private App, for repositories of another account. Continue with `GITHUB_APP_3_…`. A private App installs only on the account that owns it. |
 | `GITHUB_TOKEN_FILE` or `GITHUB_TOKEN` | PAT auth | Fine-grained GitHub PAT (file mode `600` recommended). |
 | `VERIFY_COMMITS` | No | `1` to commit via GraphQL `createCommitOnBranch` for GitHub-verified commits (default `1` for App auth, `0` for PAT). |
 | `PROTECTED_BRANCHES` | No | Comma-separated branch patterns protected from force-reset and delete (e.g. `main,release/*`). |

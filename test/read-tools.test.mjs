@@ -57,7 +57,7 @@ test("list_repos with a GitHub App reads the App's own list, newest push first, 
       return { body: { total_count: 103, repositories: Array.from({ length: p === 1 ? 100 : 3 }, (_, i) => row((p - 1) * 100 + i)) } };
     },
   });
-  const { server } = createApp({ config: config({ githubToken: null, githubApp: { appId: "1", installationId: "2", privateKey } }), fetch: gh.fetch });
+  const { server } = createApp({ config: config({ githubToken: null, githubApps: [{ appId: "1", installationId: "2", privateKey }] }), fetch: gh.fetch });
   const r = (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_repos", arguments: {} } })).result;
   assert.ok(!r.isError, r.content[0].text);
   assert.match(r.content[0].text, /^alice\/r102 /);

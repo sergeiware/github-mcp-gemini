@@ -10,18 +10,18 @@ import { ToolError } from "./rpc.mjs";
 const run = promisify(execFile);
 const FETCH_LIMIT_MS = 10 * 60_000;
 
-export function createCheckouts({ dataDir, cloneUrl = "https://github.com", getToken }) {
+export function createCheckouts({ dataDir, cloneUrl = "https://github.com", tokenFor }) {
   const pending = new Map();
 
-  async function env() {
-    const basic = Buffer.from(`x-access-token:${await getToken()}`).toString("base64");
+  async function env(owner) {
+    const basic = Buffer.from(`x-access-token:${await tokenFor(owner)}`).toString("base64");
     return { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader", GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}` };
   }
 
   async function download(owner, repo, ref, gitDir, local) {
     fs.mkdirSync(gitDir, { recursive: true, mode: 0o700 });
     await run("git", ["init", "--quiet", "--bare", gitDir]);
-    await run("git", ["--git-dir", gitDir, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", `${cloneUrl}/${owner}/${repo}.git`, `+${ref}:${local}`], { env: await env(), timeout: FETCH_LIMIT_MS });
+    await run("git", ["--git-dir", gitDir, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", `${cloneUrl}/${owner}/${repo}.git`, `+${ref}:${local}`], { env: await env(owner), timeout: FETCH_LIMIT_MS });
   }
 
   function fetchRef(owner, repo, ref) {

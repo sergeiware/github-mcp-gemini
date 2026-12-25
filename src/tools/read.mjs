@@ -17,6 +17,20 @@ const GREP_FETCH_WAIT_MS = 25_000;
 export function readTools(ctx) {
   const { gh, policy, appAuth, target, resolve, checkouts } = ctx;
 
+  // GitHub shows a search only what one token can see, so a search with no owner
+  // asks every installation. One that cannot answer does not hide the others.
+  async function search(path, owner, { signal, ...opts }) {
+    const from = owner ? (await gh.authsFor(owner, signal)).slice(0, 1) : gh.installations;
+    const done = await Promise.allSettled(from.map((installation) => gh.get(path, { ...opts, installation, signal })));
+    const found = done.filter((d) => d.status === "fulfilled").map((d) => d.value);
+    if (found.length === 0) throw done[0].reason;
+    return {
+      items: [...new Map(found.flatMap((f) => f.items).map((i) => [i.html_url ?? i, i])).values()],
+      total_count: Math.max(...found.map((f) => f.total_count)),
+      incomplete_results: found.length < from.length || found.some((f) => f.incomplete_results),
+    };
+  }
+
   const tools = [];
 
   tools.push({
@@ -38,12 +52,20 @@ export function readTools(ctx) {
       // /user/repos refuses a GitHub App token (403). The App's own list has no
       // sort order, so it is read in full and sorted here.
       let rows;
+      const unread = [];
       if (appAuth) {
         const all = [];
-        for (let p = 1; ; p++) {
-          const r = await gh.get("/installation/repositories", { query: { per_page: 100, page: p }, signal });
-          all.push(...r.repositories);
-          if (r.repositories.length < 100) break;
+        for (const installation of gh.installations) {
+          try {
+            for (let p = 1; ; p++) {
+              const r = await gh.get("/installation/repositories", { query: { per_page: 100, page: p }, installation, signal });
+              all.push(...r.repositories);
+              if (r.repositories.length < 100) break;
+            }
+          } catch (e) {
+            if (gh.installations.length === 1) throw e;
+            unread.push(`\nThe list is incomplete: installation ${installation.id} could not be read: ${e.message}`);
+          }
         }
         all.sort((a, b) => String(b.pushed_at ?? "").localeCompare(String(a.pushed_at ?? "")));
         rows = all.slice((page - 1) * perPage, page * perPage);
@@ -53,7 +75,7 @@ export function readTools(ctx) {
       const shown = rows.filter((r) => !query || r.full_name.toLowerCase().includes(query));
       const lines = shown.map((r) => `${r.full_name}  ${r.private ? "private" : "public"}  default:${r.default_branch}  pushed ${day(r.pushed_at)}${r.archived ? "  archived" : ""}${r.description ? `  ${r.description.slice(0, 120)}` : ""}`);
       const more = rows.length === perPage ? `\nMore may exist: call again with page ${page + 1}.` : "";
-      return (lines.length ? lines.join("\n") : "No repository matched.") + more;
+      return (lines.length ? lines.join("\n") : "No repository matched.") + more + unread.join("");
     },
   });
 
@@ -254,9 +276,9 @@ export function readTools(ctx) {
       const q = `${query}${owner && repo ? ` repo:${owner}/${repo}` : owner ? ` user:${owner}` : ""}`;
 
       if (kind === "code") {
-        const r = await gh.get("/search/code", { query: { q, per_page: PER_PAGE, page }, accept: "application/vnd.github.text-match+json", signal });
+        const r = await search("/search/code", owner, { query: { q, per_page: PER_PAGE, page }, accept: "application/vnd.github.text-match+json", signal });
         const items = r.items;
-        const out = [`${r.total_count} results${r.incomplete_results ? " (incomplete)" : ""}. Page ${page}.`];
+        const out = [`${Math.max(r.total_count, r.items.length)} results${r.incomplete_results ? " (incomplete)" : ""}. Page ${page}.`];
         for (const i of items) {
           out.push(`${i.repository.full_name}  ${i.path}`);
           for (const m of (i.text_matches ?? []).slice(0, 2)) out.push(`    ${m.fragment.replace(/\s+/g, " ").trim().slice(0, 300)}`);
@@ -266,8 +288,8 @@ export function readTools(ctx) {
         else out.push("Read a file with read_files. For an exact search of one repository, call grep_repo.");
         return out.join("\n");
       }
-      const r = await gh.get("/search/issues", { query: { q, per_page: PER_PAGE, page, sort: "updated" }, signal });
-      const out = [`${r.total_count} results. Page ${page}.`];
+      const r = await search("/search/issues", owner, { query: { q, per_page: PER_PAGE, page, sort: "updated" }, signal });
+      const out = [`${Math.max(r.total_count, r.items.length)} results. Page ${page}.`];
       for (const i of r.items) {
         const full = i.repository_url.split("/repos/")[1];
         out.push(`${full}#${i.number}  ${i.pull_request ? "PR" : "issue"}  ${i.state}  ${i.title.slice(0, 150)}  (by ${i.user?.login ?? "?"}, updated ${day(i.updated_at)})`);

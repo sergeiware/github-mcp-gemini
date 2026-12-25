@@ -103,7 +103,7 @@ export function gitTools(ctx) {
           expectedHeadOid: tip,
         },
       },
-      { signal },
+      { owner, signal },
     );
     const commit = data?.createCommitOnBranch?.commit;
     if (!commit?.oid) throw new ToolError("GitHub did not return a commit SHA from createCommitOnBranch.");

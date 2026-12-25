@@ -36,9 +36,9 @@ export function instructions({ readOnly, adminTools: admin }) {
 
 export function createApp({ config, fetch = globalThis.fetch }) {
   const userAgent = `github-mcp-gemini/${packageVersion()}`;
-  const gh = config.githubApp
+  const gh = config.githubApps
     ? createGitHub({
-        getToken: createGitHubAppAuth({ ...config.githubApp, apiUrl: config.githubApiUrl, fetch, userAgent }).getToken,
+        installations: config.githubApps.map((app) => createGitHubAppAuth({ ...app, apiUrl: config.githubApiUrl, fetch, userAgent })),
         apiUrl: config.githubApiUrl,
         fetch,
         userAgent,
@@ -48,12 +48,12 @@ export function createApp({ config, fetch = globalThis.fetch }) {
   const ctx = toolContext({
     gh,
     policy,
-    appAuth: Boolean(config.githubApp),
+    appAuth: Boolean(config.githubApps),
     verifyCommits: Boolean(config.verifyCommits),
     protectDefaultBranch: Boolean(config.protectDefaultBranch),
     allowForcePush: config.allowForcePush !== false,
   });
-  ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, getToken: gh.token });
+  ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, tokenFor: gh.tokenFor });
   const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...adminTools(ctx)];
   // Settings tools need ADMIN_TOOLS on, and READ_ONLY removes every write.
   const tools = all.filter((t) => (!t.admin || config.adminTools) && (!t.write || !config.readOnly));

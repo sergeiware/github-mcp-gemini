@@ -22,18 +22,30 @@ function secret(env, name) {
   return env[name]?.trim() || null;
 }
 
+// A private GitHub App installs only on the account that owns it, so each
+// account has its own App: GITHUB_APP_*, then GITHUB_APP_2_*, and so on.
+function appsOf(env) {
+  const apps = [];
+  for (let n = 1; ; n++) {
+    const prefix = n === 1 ? "GITHUB_APP" : `GITHUB_APP_${n}`;
+    const app = {
+      appId: env[`${prefix}_ID`]?.trim() || null,
+      installationId: env[`${prefix}_INSTALLATION_ID`]?.trim() || null,
+      privateKey: secret(env, `${prefix}_PRIVATE_KEY`),
+    };
+    const set = Object.values(app).filter(Boolean).length;
+    if (set === 0) return apps;
+    if (set < 3) throw new Error(`GitHub App auth requires ${prefix}_ID, ${prefix}_INSTALLATION_ID, and ${prefix}_PRIVATE_KEY_FILE (or ${prefix}_PRIVATE_KEY)`);
+    apps.push(app);
+  }
+}
+
 export function loadConfig(env = process.env) {
   const dataDir = (env.DATA_DIR || path.join(os.homedir(), ".github-mcp-gemini")).replace(/^~(?=\/)/, os.homedir());
 
   const githubToken = secret(env, "GITHUB_TOKEN");
-  const githubAppId = env.GITHUB_APP_ID?.trim() || null;
-  const githubAppInstallationId = env.GITHUB_APP_INSTALLATION_ID?.trim() || null;
-  const githubAppPrivateKey = secret(env, "GITHUB_APP_PRIVATE_KEY");
-
-  const hasApp = Boolean(githubAppId || githubAppInstallationId || githubAppPrivateKey);
-  if (hasApp && (!githubAppId || !githubAppInstallationId || !githubAppPrivateKey)) {
-    throw new Error("GitHub App auth requires GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, and GITHUB_APP_PRIVATE_KEY_FILE (or GITHUB_APP_PRIVATE_KEY)");
-  }
+  const githubApps = appsOf(env);
+  const hasApp = githubApps.length > 0;
   if (!githubToken && !hasApp) {
     throw new Error("set GITHUB_TOKEN_FILE (mode 600) or GITHUB_TOKEN, or configure GitHub App auth (GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY_FILE)");
   }
@@ -74,7 +86,7 @@ export function loadConfig(env = process.env) {
 
   return {
     githubToken,
-    githubApp: hasApp ? { appId: githubAppId, installationId: githubAppInstallationId, privateKey: githubAppPrivateKey } : null,
+    githubApps: hasApp ? githubApps : null,
     githubApiUrl: env.GITHUB_API_URL || "https://api.github.com",
     githubCloneUrl: env.GITHUB_CLONE_URL || "https://github.com",
     publicUrl,
