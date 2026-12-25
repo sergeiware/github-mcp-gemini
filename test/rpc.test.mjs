@@ -12,8 +12,18 @@ test("initialize answers with the version that the client asked for, and instruc
   assert.equal(r.result.protocolVersion, "2025-11-25");
   assert.deepEqual(r.result.capabilities, { tools: {} });
   assert.match(r.result.instructions, /never answer from memory/);
+  assert.match(r.result.instructions.slice(0, 512), /new branch, open a pull request, then merge it with merge_pull_request\. Do not commit to the default branch/);
   const old = await server.handle({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "1999-01-01" } });
   assert.equal(old.result.protocolVersion, "2025-11-25");
+});
+
+test("the commit tools send an agent to a feature branch and a pull request", async () => {
+  const { tools } = (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result;
+  for (const name of ["commit_files", "patch_files"]) {
+    const tool = tools.find((t) => t.name === name);
+    assert.match(tool.description, /create_or_update_pull_request, and merge it with merge_pull_request/);
+    assert.match(tool.inputSchema.properties.branch.description, /Not the default branch/);
+  }
 });
 
 test("a notification gets no answer, and a bad message gets -32600", async () => {

@@ -104,7 +104,7 @@ export function collabTools(ctx) {
     name: "create_or_update_pull_request",
     title: "Create or update a pull request",
     description:
-      "Without number: opens a pull request from head into base (base defaults to the default branch). " +
+      "Without number: opens a pull request from head into base (base defaults to the default branch). To land it, call merge_pull_request next. " +
       `With number: changes the title, the description, the base, or closes or reopens it. ${ACT}`,
     inputSchema: {
       type: "object",
@@ -148,7 +148,7 @@ export function collabTools(ctx) {
     name: "merge_pull_request",
     title: "Merge a pull request",
     description:
-      'Merges a pull request into its base branch, with method "merge", "squash" or "rebase". ' +
+      'Merges a pull request into its base branch, with method "merge", "squash" or "rebase". This is how a change reaches the default branch. ' +
       `Give expected_head_sha (from get_pull_request) so that nothing merges if the branch changed after you read it. ${ACT}`,
     inputSchema: {
       type: "object",

@@ -17,6 +17,8 @@ const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true,
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 const ACT = "To change the repository, always call this tool, and never say that a change is done before the tool confirms it.";
+const NEXT = "Then open a pull request with create_or_update_pull_request, and merge it with merge_pull_request.";
+const BRANCH = "Feature branch to commit to, such as fix/login-error. Not the default branch: changes reach it through a pull request.";
 const MAX_FILES = 100;
 const MAX_PATCHES = 100;
 const MAX_CONTENT = 10 * 1024 * 1024;
@@ -269,15 +271,15 @@ export function gitTools(ctx) {
     name: "commit_files",
     title: "Commit files",
     description:
-      "Writes one commit to a branch, with many files added, changed or deleted at once. Give the complete new content of each file. " +
+      "Writes one commit to a feature branch, with many files added, changed or deleted at once. Give the complete new content of each file. " +
       "If the branch does not exist, the tool creates it from create_from (default: the default branch). " +
-      `The commit goes on top of the branch: if someone pushed in the meantime, it fails, and you read the files again. ${ACT}`,
+      `The commit goes on top of the branch: if someone pushed in the meantime, it fails, and you read the files again. ${NEXT} ${ACT}`,
     inputSchema: {
       type: "object",
       properties: {
         owner: OWNER,
         repo: REPO,
-        branch: { type: "string", description: "Branch to commit to. It can be the default branch." },
+        branch: { type: "string", description: BRANCH },
         message: { type: "string", description: "Commit message." },
         files: {
           type: "array",
@@ -318,13 +320,13 @@ export function gitTools(ctx) {
     description:
       "Applies targeted search-and-replace edits to one or more existing files in a single commit without re-sending entire files. " +
       "Each patch replaces an exact text match; if a match is missing or ambiguous (unless replace_all is true), nothing is written. " +
-      `If the branch does not exist, creates it from create_from (default: the default branch). ${ACT}`,
+      `If the branch does not exist, creates it from create_from (default: the default branch). ${NEXT} ${ACT}`,
     inputSchema: {
       type: "object",
       properties: {
         owner: OWNER,
         repo: REPO,
-        branch: { type: "string", description: "Branch to commit to." },
+        branch: { type: "string", description: BRANCH },
         message: { type: "string", description: "Commit message." },
         patches: {
           type: "array",

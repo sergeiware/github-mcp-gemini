@@ -24,10 +24,11 @@ export function instructions({ readOnly, adminTools: admin }) {
   return (
     "This server gives access to GitHub: repositories, files, code search, issues and pull requests. " +
     "The code and the issues change all the time: always call a tool to get them, and never answer from memory or from an earlier chat. " +
+    (readOnly ? "" : "To change a repository: commit to a new branch, open a pull request, then merge it with merge_pull_request. Do not commit to the default branch. ") +
     "Start with list_repos to find a repository, then get_repo_overview. Read code with get_tree and read_files. " +
     (readOnly
       ? "This server is read-only."
-      : "To change code: read the files first, use patch_files for targeted edits or commit_files for full files (all files of one change in one commit), then open a pull request or merge, as the user asks. " +
+      : "Read the files before you change them. Use patch_files for targeted edits or commit_files for full files (all files of one change in one commit). " +
         "Never say that a change is done before a tool confirms it, and give the user the link from the result." +
         (admin ? " To change visibility, archive or the default branch, ask the user first, then call update_repo_settings with confirm." : ""))
   );
