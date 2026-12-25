@@ -7,6 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createOAuth } from "../src/oauth.mjs";
 import { serveHttp, newToken } from "../src/http.mjs";
 import { createApp } from "../src/app.mjs";
@@ -171,6 +173,7 @@ async function isolated(t, { file, now } = {}) {
   return {
     file: own,
     auth,
+    json: (p, body) => send(p, body, "application/json"),
     register: (meta) => send("/oauth/register", JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post", ...meta }), "application/json"),
     page: (c) => fetch(`${base}/oauth/authorize?${form({ ...query(c), response_type: "code" })}`),
     approve: (c, secret = SECRET) => send("/oauth/authorize", form({ ...query(c), approval_secret: secret })),
@@ -265,4 +268,46 @@ test("test_twenty_approved_clients_when_another_pending_one_is_approved_then_it_
 test("test_registration_when_its_metadata_is_too_long_for_a_client_id_then_it_is_refused", async (t) => {
   const s = await isolated(t);
   assert.equal((await s.register({ redirect_uris: [`${REDIRECT}/${"x".repeat(4000)}`] })).status, 400);
+});
+
+test("test_revoke_command_when_the_server_is_in_the_middle_of_a_save_then_the_client_stays_revoked", async (t) => {
+  let during = null;
+  const s = await isolated(t, {
+    now: () => {
+      const run = during;
+      during = null;
+      run?.();
+      return Date.now();
+    },
+  });
+  const c = await (await s.register({ client_name: "Revoked" })).json();
+  const first = await (await s.trade(c, await s.approve(c))).json();
+  let exit;
+  // The refresh has read the state and has not saved it. Give the command
+  // time to finish here, which it can do only when nothing holds it back.
+  during = () => {
+    const child = spawn(process.execPath, [new URL("../bin/github-mcp.mjs", import.meta.url).pathname, "revoke", c.client_id], {
+      env: { DATA_DIR: path.dirname(s.file), PUBLIC_URL: PUBLIC, APPROVAL_SECRET: SECRET, GITHUB_TOKEN: "unused" },
+      stdio: "ignore",
+    });
+    exit = once(child, "exit");
+    const end = Date.now() + 3000;
+    while (Date.now() < end && fs.readFileSync(s.file, "utf8").includes(c.client_id)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  };
+  const next = await (await s.refresh(c, first.refresh_token)).json();
+  assert.deepEqual(await exit, [0, null]);
+  assert.deepEqual(s.auth.clients(), []);
+  for (const token of [first.access_token, next.access_token]) assert.equal((await s.call(token)).status, 401);
+});
+
+test("test_json_body_when_it_is_not_an_object_then_it_is_a_bad_request", async (t) => {
+  const s = await isolated(t);
+  for (const body of ["null", "[]", "1"]) {
+    const reg = await s.json("/oauth/register", body);
+    assert.equal(reg.status, 400, body);
+    assert.equal((await reg.json()).error, "invalid_client_metadata", body);
+    const tok = await s.json("/oauth/token", body);
+    assert.equal(tok.status, 400, body);
+    assert.equal((await tok.json()).error, "invalid_request", body);
+  }
 });
