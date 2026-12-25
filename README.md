@@ -111,7 +111,7 @@ node scripts/gemini-allow-tools.mjs --connector GitHub --cdp-url http://127.0.0.
 | `APPROVAL_SECRET_FILE` or `APPROVAL_SECRET` | No | Secret for the OAuth approval page (auto-generated in `DATA_DIR/approval.secret` if unset). |
 | `DATA_DIR` | No | State directory for OAuth tokens and approval secret. Default `~/.github-mcp-gemini`. |
 | `HOST` / `PORT` | No | Bind host (`127.0.0.1`) and port (`7814`). |
-| `ALLOWED_REDIRECT_HOSTS` | No | Comma-separated OAuth redirect hosts (defaults to Gemini, Claude, ChatGPT, and localhost). |
+| `ALLOWED_REDIRECT_HOSTS` | No | Comma-separated OAuth redirect hosts (defaults to Gemini's hosts). Localhost is always allowed. |
 
 ## Tests
 
