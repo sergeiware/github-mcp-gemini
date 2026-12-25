@@ -12,6 +12,7 @@ import { once } from "node:events";
 import { createOAuth } from "../src/oauth.mjs";
 import { serveHttp, newToken } from "../src/http.mjs";
 import { createApp } from "../src/app.mjs";
+import { loadConfig } from "../src/config.mjs";
 import { fakeGitHub, config } from "./fake-github.mjs";
 
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "github-mcp-oauth-"));
@@ -162,20 +163,20 @@ test("audit: strangers cannot fill the client table, and wrong tries never lock 
   assert.ok(new URL(ok.headers.get("location")).searchParams.get("code"));
 });
 
-async function isolated(t, { file, now } = {}) {
+async function isolated(t, { file, now, redirectHosts } = {}) {
   const own = file ?? path.join(fs.mkdtempSync(path.join(DIR, "own-")), "oauth.json");
-  const auth = createOAuth({ approvalSecret: SECRET, publicUrl: PUBLIC, route: ROUTE, file: own, ...(now ? { now } : {}) });
+  const auth = createOAuth({ approvalSecret: SECRET, publicUrl: PUBLIC, route: ROUTE, file: own, ...(now ? { now } : {}), ...(redirectHosts ? { redirectHosts } : {}) });
   const run = await serveHttp({ server, oauth: auth, route: ROUTE });
   t.after(() => run.close());
   const base = `http://127.0.0.1:${run.port}${ROUTE}`;
   const send = (p, body, type = "application/x-www-form-urlencoded") => fetch(base + p, { method: "POST", redirect: "manual", headers: { "content-type": type }, body });
-  const query = (c) => ({ client_id: c.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256" });
+  const query = (c, uri = REDIRECT) => ({ client_id: c.client_id, redirect_uri: uri, code_challenge: challenge, code_challenge_method: "S256" });
   return {
     file: own,
     auth,
     json: (p, body) => send(p, body, "application/json"),
     register: (meta) => send("/oauth/register", JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post", ...meta }), "application/json"),
-    page: (c) => fetch(`${base}/oauth/authorize?${form({ ...query(c), response_type: "code" })}`),
+    page: (c, uri) => fetch(`${base}/oauth/authorize?${form({ ...query(c, uri), response_type: "code" })}`),
     approve: (c, secret = SECRET) => send("/oauth/authorize", form({ ...query(c), approval_secret: secret })),
     trade: (c, res, secret = c.client_secret) => send("/oauth/token", form({ grant_type: "authorization_code", code: new URL(res.headers.get("location")).searchParams.get("code"), redirect_uri: REDIRECT, client_id: c.client_id, client_secret: secret, code_verifier: verifier })),
     refresh: (c, token) => send("/oauth/token", form({ grant_type: "refresh_token", refresh_token: token, client_id: c.client_id, client_secret: c.client_secret })),
@@ -263,6 +264,20 @@ test("test_twenty_approved_clients_when_another_pending_one_is_approved_then_it_
   assert.equal((await s.approve(all[0])).status, 302);
   assert.equal(s.auth.clients().length, 20);
   assert.equal((await s.register({})).status, 400);
+});
+
+test("test_exact_callback_urls_when_another_path_on_the_host_registers_then_only_the_listed_url_connects", async (t) => {
+  const loose = await isolated(t);
+  const other = new URL("/r/other", REDIRECT).href;
+  const early = await (await loose.register({ redirect_uris: [REDIRECT, other] })).json();
+  const { redirectHosts } = loadConfig({ PUBLIC_URL: PUBLIC, GITHUB_TOKEN: "unused", APPROVAL_SECRET: SECRET, DATA_DIR: DIR, ALLOWED_REDIRECT_HOSTS: REDIRECT });
+  const s = await isolated(t, { file: loose.file, redirectHosts });
+  for (const uri of [other, `${REDIRECT}/more`, `${REDIRECT}?next=1`]) assert.equal((await s.register({ redirect_uris: [uri] })).status, 400);
+  assert.equal((await s.register({ redirect_uris: [REDIRECT, other] })).status, 400);
+  assert.equal((await s.page(early)).status, 200);
+  assert.equal((await s.page(early, other)).status, 400);
+  const c = await (await s.register({})).json();
+  assert.equal((await s.trade(c, await s.approve(c))).status, 200);
 });
 
 test("test_registration_when_its_metadata_is_too_long_for_a_client_id_then_it_is_refused", async (t) => {

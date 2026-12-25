@@ -54,7 +54,8 @@ const jsonObject = (text) => {
   return value;
 };
 
-// `redirectHosts`: a list of host names, or ["*"] for any https host.
+// `redirectHosts`: a list of host names, exact https:// callback URLs, or
+// ["*"] for any https host.
 export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHosts = DEFAULT_REDIRECT_HOSTS, title = "GitHub", now = () => Date.now(), log = () => {} }) {
   if (typeof approvalSecret !== "string" || approvalSecret.length < 16) throw new Error("the approval secret needs 16 characters or more");
   const base = new URL(publicUrl);
@@ -179,7 +180,7 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     }
     if (local(url.hostname)) return url.protocol === "http:" || url.protocol === "https:";
     if (url.protocol !== "https:") return false;
-    return anyHost || redirectHosts.includes(url.hostname);
+    return anyHost || redirectHosts.includes(url.hostname) || redirectHosts.includes(u);
   }
 
   function pruneClients() {
@@ -212,10 +213,10 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     }
     const uris = Array.isArray(meta.redirect_uris) ? meta.redirect_uris : [];
     if (uris.length === 0 || uris.length > 16 || !uris.every(allowedRedirect)) {
-      log(`refused a registration: redirect host not allowed`);
+      log(`refused a registration: redirect address not allowed`);
       return send(400, {
         error: "invalid_redirect_uri",
-        error_description: "each redirect_uri must be https on an allowed host. The owner sets the hosts in ALLOWED_REDIRECT_HOSTS.",
+        error_description: "each redirect_uri must be an allowed https address. The owner sets the hosts or exact URLs in ALLOWED_REDIRECT_HOSTS.",
       });
     }
     // Registration needs no auth, so a stranger can register too. The client
@@ -280,7 +281,7 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
     // With no known client or no known address, the page sends nobody back,
     // because the address could belong to an attacker.
     if (!client) return html(400, "<p>Unknown client. Register it first.</p>");
-    if (!client.redirectUris.includes(params.redirect_uri)) return html(400, "<p>That redirect_uri is not registered for this client.</p>");
+    if (!client.redirectUris.includes(params.redirect_uri) || !allowedRedirect(params.redirect_uri)) return html(400, "<p>That redirect_uri is not registered for this client, or this server no longer allows it.</p>");
     // Before the approval, an error shows a page and sends nobody to the
     // redirect address, so this server is no open redirect.
     const back = (query) => {
