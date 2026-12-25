@@ -166,6 +166,45 @@ test("a code pull request into the default branch merges, pinned to the head tha
   assert.equal(sent(), "d".repeat(40));
 });
 
+test("a merge names the checks on its head that are red or still running, and never fails on them", async () => {
+  const merge = async (checks) => {
+    const { call, gh } = setup(base({
+      [`GET ${R}/pulls/12`]: json({ number: 12, head: { sha: TIP } }),
+      [`PUT ${R}/pulls/12/merge`]: json({ sha: "9".repeat(40), message: "ok" }),
+      ...checks,
+    }));
+    const r = await call("merge_pull_request", { number: 12 });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.match(r.content[0].text, /^Merged pull request #12/);
+    const keys = gh.calls.map((c) => c.key);
+    assert.ok(keys.indexOf(`PUT ${R}/pulls/12/merge`) < keys.indexOf(`GET ${R}/commits/${TIP}/check-runs`), "the merge does not wait for the checks");
+    return r.content[0].text;
+  };
+  const runs = (check_runs) => ({ [`GET ${R}/commits/${TIP}/check-runs`]: json({ total_count: check_runs.length, check_runs }) });
+  const statuses = (list) => ({ [`GET ${R}/commits/${TIP}/status`]: json({ statuses: list }) });
+
+  const mixed = await merge({
+    ...runs([
+      { name: "unit", status: "completed", conclusion: "failure" },
+      { name: "lint", status: "completed", conclusion: "success" },
+      { name: "docs", status: "completed", conclusion: "skipped" },
+      { name: "e2e", status: "in_progress", conclusion: null },
+    ]),
+    ...statuses([{ context: "deploy", state: "error" }, { context: "scan", state: "pending" }, { context: "cla", state: "success" }]),
+  });
+  assert.match(mixed, /Red checks on the merged head: unit, deploy\./);
+  assert.match(mixed, /Still running: e2e, scan\./);
+  assert.doesNotMatch(mixed, /lint|docs|cla/);
+
+  const green = await merge({ ...runs([{ name: "unit", status: "completed", conclusion: "success" }]), ...statuses([]) });
+  assert.doesNotMatch(green, /check|running/i);
+
+  const denied = json({ message: "Resource not accessible by integration" }, 403);
+  const unread = await merge({ [`GET ${R}/commits/${TIP}/check-runs`]: denied, [`GET ${R}/commits/${TIP}/status`]: denied });
+  assert.match(unread, /The checks could not be read/);
+  await merge({ [`GET ${R}/commits/${TIP}/check-runs`]: json("not the expected shape"), ...statuses(null) });
+});
+
 test("a head that moved before the merge stops it", async () => {
   const { call } = setup(base({
     [`GET ${R}/pulls/11`]: json({ number: 11, base: { ref: "main" }, head: { sha: TIP } }),

@@ -13,10 +13,40 @@ const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true,
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const ACT = "To change the repository, always call this tool, and never say that a change is done before the tool confirms it.";
 const BODY_CHARS = 6_000;
+const CHECKS_MS = 5_000;
 const NUMBER = { type: "integer", description: "The number of the pull request or issue." };
 
 const who = (u) => u?.login ?? "?";
 const cut = (t, n = BODY_CHARS) => (!t ? "(empty)" : t.length > n ? `${t.slice(0, n)}\n[cut: ${t.length - n} more characters]` : t);
+
+// The checks on a merged head that are red or still running, as text for the
+// answer. The merge is done by then, so nothing here throws.
+async function checksNote(gh, base, sha, signal) {
+  const limit = AbortSignal.any([AbortSignal.timeout(CHECKS_MS), ...(signal ? [signal] : [])]);
+  const red = [];
+  const running = [];
+  const read = await Promise.allSettled([
+    gh.get(`${base}/commits/${sha}/check-runs`, { query: { per_page: 100 }, signal: limit }).then((r) => {
+      for (const c of r.check_runs) {
+        if (c.status !== "completed") running.push(c.name);
+        else if (!["success", "neutral", "skipped"].includes(c.conclusion)) red.push(c.name);
+      }
+      if (r.total_count > r.check_runs.length) throw new Error("more checks than one page");
+    }),
+    gh.get(`${base}/commits/${sha}/status`, { query: { per_page: 100 }, signal: limit }).then((r) => {
+      for (const c of r.statuses) {
+        if (c.state === "pending") running.push(c.context);
+        else if (c.state !== "success") red.push(c.context);
+      }
+    }),
+  ]);
+  const failed = read.filter((x) => x.status === "rejected").length;
+  return [
+    red.length ? `\nRed checks on the merged head: ${red.join(", ")}.` : "",
+    running.length ? `\nStill running: ${running.join(", ")}.` : "",
+    failed === read.length ? "\nThe checks could not be read, so their state is unknown." : failed ? "\nSome checks could not be read." : "",
+  ].join("");
+}
 
 export function collabTools(ctx) {
   const { gh, target } = ctx;
@@ -147,7 +177,7 @@ export function collabTools(ctx) {
     title: "Merge a pull request",
     description:
       'Merges a pull request into its base branch, with method "merge", "squash" or "rebase". This is how a change reaches the default branch. ' +
-      `Give expected_head_sha (from get_pull_request) so that nothing merges if the branch changed after you read it. ${ACT}`,
+      `Give expected_head_sha (from get_pull_request) so that nothing merges if the branch changed after you read it. The answer names the checks that are red or still running; they do not stop the merge. ${ACT}`,
     inputSchema: {
       type: "object",
       properties: {
@@ -177,14 +207,16 @@ export function collabTools(ctx) {
 
       body.sha ??= (await gh.get(`${base}/pulls/${n}`, { signal })).head.sha;
 
+      let merged;
       try {
         const r = (await gh.request("PUT", `${base}/pulls/${n}/merge`, { body, signal })).data;
-        return `Merged pull request #${n} with ${body.merge_method}: ${r.sha}. ${r.message ?? ""}`.trim();
+        merged = `Merged pull request #${n} with ${body.merge_method}: ${r.sha}. ${r.message ?? ""}`.trim();
       } catch (e) {
         if (e.status === 405) throw new ToolError(`GitHub did not merge #${n}: ${e.message}. Check get_pull_request for conflicts, failed checks or required reviews.`);
         if (e.status === 409) throw new ToolError(`The head of #${n} is not ${body.sha}: the branch changed. Read the pull request again.`);
         throw e;
       }
+      return merged + (await checksNote(gh, base, body.sha, signal));
     },
   });
 
