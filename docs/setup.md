@@ -96,7 +96,7 @@ curl -fsS "https://your-host.example/.well-known/oauth-protected-resource"
    - **Name**: `GitHub`
    - **Server URL**: your `PUBLIC_URL` (for example `https://your-host.example/mcp`)
    - Leave OAuth client ID and client secret blank (the server supports OAuth 2.1 dynamic client registration).
-5. Complete the OAuth redirect: paste the approval secret from `~/.github-mcp-gemini/approval.secret` and click **Approve**.
+5. Complete the OAuth redirect: paste the approval secret from `~/.github-mcp-gemini/approval.secret` and click **Approve**. Do this within one hour of adding the app; after that, add it again.
 
 ## 5. Set every tool to Allow (required for writes)
 

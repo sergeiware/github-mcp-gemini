@@ -159,3 +159,110 @@ test("audit: strangers cannot fill the client table, and wrong tries never lock 
   assert.equal(ok.status, 302);
   assert.ok(new URL(ok.headers.get("location")).searchParams.get("code"));
 });
+
+async function isolated(t, { file, now } = {}) {
+  const own = file ?? path.join(fs.mkdtempSync(path.join(DIR, "own-")), "oauth.json");
+  const auth = createOAuth({ approvalSecret: SECRET, publicUrl: PUBLIC, route: ROUTE, file: own, ...(now ? { now } : {}) });
+  const run = await serveHttp({ server, oauth: auth, route: ROUTE });
+  t.after(() => run.close());
+  const base = `http://127.0.0.1:${run.port}${ROUTE}`;
+  const send = (p, body, type = "application/x-www-form-urlencoded") => fetch(base + p, { method: "POST", redirect: "manual", headers: { "content-type": type }, body });
+  const query = (c) => ({ client_id: c.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256" });
+  return {
+    file: own,
+    auth,
+    register: (meta) => send("/oauth/register", JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post", ...meta }), "application/json"),
+    page: (c) => fetch(`${base}/oauth/authorize?${form({ ...query(c), response_type: "code" })}`),
+    approve: (c, secret = SECRET) => send("/oauth/authorize", form({ ...query(c), approval_secret: secret })),
+    trade: (c, res, secret = c.client_secret) => send("/oauth/token", form({ grant_type: "authorization_code", code: new URL(res.headers.get("location")).searchParams.get("code"), redirect_uri: REDIRECT, client_id: c.client_id, client_secret: secret, code_verifier: verifier })),
+    refresh: (c, token) => send("/oauth/token", form({ grant_type: "refresh_token", refresh_token: token, client_id: c.client_id, client_secret: c.client_secret })),
+    call: (token) => fetch(base, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(init) }),
+  };
+}
+
+test("test_owner_pending_when_strangers_flood_registration_then_owner_still_signs_in", async (t) => {
+  const s = await isolated(t);
+  const owner = await (await s.register({ client_name: "Owner" })).json();
+  const before = fs.readFileSync(s.file, "utf8");
+  for (let i = 0; i < 60; i++) assert.equal((await s.register({ client_name: `spam${i}` })).status, 201);
+  const after = fs.readFileSync(s.file, "utf8");
+  const page = await s.page(owner);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /<strong>Owner<\/strong>/);
+  assert.equal(after, before);
+  const ok = await s.approve(owner);
+  assert.equal(ok.status, 302);
+  assert.equal((await s.trade(owner, ok, "wrong")).status, 401);
+  const res = await s.trade(owner, ok);
+  assert.equal(res.status, 200);
+  assert.equal((await s.call((await res.json()).access_token)).status, 200);
+  assert.deepEqual(s.auth.clients().map((c) => c.name), ["Owner"]);
+});
+
+test("test_owner_pending_when_server_restarts_then_owner_still_signs_in", async (t) => {
+  const s = await isolated(t);
+  const owner = await (await s.register({ client_name: "Owner" })).json();
+  const next = await isolated(t, { file: s.file });
+  const ok = await next.approve(owner);
+  assert.equal(ok.status, 302);
+  assert.equal((await next.trade(owner, ok)).status, 200);
+});
+
+test("test_pending_client_when_an_hour_passes_then_it_is_unknown_and_an_approved_one_stays", async (t) => {
+  let clock = Date.now();
+  const s = await isolated(t, { now: () => clock });
+  const kept = await (await s.register({ client_name: "Kept" })).json();
+  const late = await (await s.register({ client_name: "Late" })).json();
+  assert.equal((await s.approve(kept)).status, 302);
+  clock += 3_600_001;
+  assert.equal((await s.page(late)).status, 400);
+  assert.equal((await s.approve(late)).status, 400);
+  assert.equal((await s.page(kept)).status, 200);
+});
+
+test("test_pending_client_id_when_altered_then_it_is_unknown", async (t) => {
+  const s = await isolated(t);
+  const real = await (await s.register({ client_name: "Real" })).json();
+  const [nonce, claims, mac] = real.client_id.split(".");
+  const forged = Buffer.from(Buffer.from(claims, "base64url").toString("utf8").replace("Real", "Fake")).toString("base64url");
+  assert.notEqual(forged, claims);
+  for (const id of [`${nonce}.${forged}.${mac}`, `${nonce}.${claims}`, `${nonce}.${claims}.`, `c_other.${claims}.${mac}`]) {
+    assert.equal((await s.approve({ client_id: id })).status, 400, id);
+  }
+  assert.equal((await s.approve(real)).status, 302);
+});
+
+test("test_state_file_from_before_when_loaded_then_its_clients_and_tokens_still_work", async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(DIR, "old-")), "oauth.json");
+  const digest = (v) => crypto.createHash("sha256").update(v).digest("hex");
+  const row = (over) => ({ name: "Gemini", redirectUris: [REDIRECT], method: "client_secret_post", secret: digest("client-credential"), approved: true, at: "2026-01-01T00:00:00.000Z", ...over });
+  const exp = Date.now() + 3_600_000;
+  fs.writeFileSync(file, JSON.stringify({
+    clients: { "gemini-web": row(), c_waiting: row({ approved: false, at: new Date().toISOString() }), c_stale: row({ approved: false }) },
+    access: { [digest("old-access")]: { client: "gemini-web", exp } },
+    refresh: { [digest("old-refresh")]: { client: "gemini-web", exp } },
+    used: {},
+  }));
+  const s = await isolated(t, { file });
+  for (let i = 0; i < 30; i++) await s.register({ client_name: `spam${i}` });
+  assert.equal((await s.call("old-access")).status, 200);
+  assert.equal((await s.refresh({ client_id: "gemini-web", client_secret: "client-credential" }, "old-refresh")).status, 200);
+  assert.equal((await s.approve({ client_id: "c_waiting" })).status, 302);
+  assert.deepEqual(s.auth.clients().map((c) => c.id), ["gemini-web", "c_waiting"]);
+});
+
+test("test_twenty_approved_clients_when_another_pending_one_is_approved_then_it_is_refused", async (t) => {
+  const s = await isolated(t);
+  const all = [];
+  for (let i = 0; i < 21; i++) all.push(await (await s.register({ client_name: `c${i}` })).json());
+  for (const c of all.slice(0, 20)) assert.equal((await s.approve(c)).status, 302);
+  assert.equal((await s.approve(all[20])).status, 400);
+  assert.equal((await s.approve(all[0])).status, 302);
+  assert.equal(s.auth.clients().length, 20);
+  assert.equal((await s.register({})).status, 400);
+});
+
+test("test_registration_when_its_metadata_is_too_long_for_a_client_id_then_it_is_refused", async (t) => {
+  const s = await isolated(t);
+  assert.equal((await s.register({ redirect_uris: [`${REDIRECT}/${"x".repeat(4000)}`] })).status, 400);
+});
