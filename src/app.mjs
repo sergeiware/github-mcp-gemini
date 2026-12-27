@@ -10,6 +10,7 @@ import { toolContext } from "./tools/context.mjs";
 import { gitTools } from "./tools/git.mjs";
 import { collabTools } from "./tools/collab.mjs";
 import { adminTools } from "./tools/admin.mjs";
+import { repoTools } from "./tools/repos.mjs";
 
 export function packageVersion() {
   try {
@@ -39,6 +40,7 @@ export function createApp({ config, fetch = globalThis.fetch }) {
   const gh = config.githubApps
     ? createGitHub({
         installations: config.githubApps.map((app) => createGitHubAppAuth({ ...app, apiUrl: config.githubApiUrl, fetch, userAgent })),
+        userToken: config.githubUserToken ?? null,
         apiUrl: config.githubApiUrl,
         fetch,
         userAgent,
@@ -54,7 +56,7 @@ export function createApp({ config, fetch = globalThis.fetch }) {
     allowForcePush: config.allowForcePush !== false,
   });
   ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, tokenFor: gh.tokenFor });
-  const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...adminTools(ctx)];
+  const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...repoTools(ctx), ...adminTools(ctx)];
   // Settings tools need ADMIN_TOOLS on, and READ_ONLY removes every write.
   const tools = all.filter((t) => (!t.admin || config.adminTools) && (!t.write || !config.readOnly));
   const server = createServer({
