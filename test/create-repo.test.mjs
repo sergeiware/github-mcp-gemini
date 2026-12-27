@@ -167,3 +167,23 @@ test("create_repo enforces ALLOWED_CREATE_OWNERS and refuses user tokens with de
   assert.equal(refusedAdmin.isError, true);
   assert.match(refusedAdmin.content[0].text, /forbidden scope\(s\): admin:org/);
 });
+
+test("repo reads fall back to scope-checked user token when App installation returns 404 on a newly created repo", async () => {
+  const routes = {
+    "POST /app/installations/100/access_tokens": { status: 201, body: { token: "inst-token", expires_at: new Date(Date.now() + 3600_000).toISOString() } },
+    "GET /app/installations/100": { body: { id: 100, account: { login: "acme", type: "Organization" } } },
+    "GET /user": { body: { login: "alice" }, headers: { "x-oauth-scopes": "repo" } },
+    "GET /repos/acme/brand-new": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token"
+        ? { status: 404, body: { message: "Not Found" } }
+        : { body: { full_name: "acme/brand-new", private: true, visibility: "private", default_branch: "main", html_url: "https://github.com/acme/brand-new" } },
+    "GET /repos/acme/brand-new/topics": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token"
+        ? { status: 404, body: { message: "Not Found" } }
+        : { body: { names: [] } },
+  };
+  const app = setup(routes, { githubToken: null, githubUserToken: "user-pat-test", githubApps: [{ appId: "1", installationId: "100", privateKey: PEM }] });
+  const r = await app.call("get_repo_settings", { owner: "acme", repo: "brand-new" });
+  assert.equal(r.isError, false, r.content[0].text);
+  assert.match(r.content[0].text, /acme\/brand-new\s+visibility: private/);
+});
