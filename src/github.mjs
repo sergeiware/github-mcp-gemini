@@ -208,7 +208,14 @@ export function createGitHub({ token, installations, userToken = null, userToken
     assertSafeRequest(method, path, opts.body);
     if (installation) return send(installation, method, path, { signal, ...opts });
     const owner = /^\/(?:repos|orgs)\/([^/]+)\//.exec(path)?.[1];
-    return tryEach(owner ? await authsFor(owner, signal) : auths.slice(0, 1), (auth) => send(auth, method, path, { signal, ...opts }));
+    try {
+      return await tryEach(owner ? await authsFor(owner, signal) : auths.slice(0, 1), (auth) => send(auth, method, path, { signal, ...opts }));
+    } catch (e) {
+      if ((e.status === 404 || e.notFound) && owner && installations && userAuth) {
+        return userRequest(method, path, { signal, ...opts });
+      }
+      throw e;
+    }
   }
 
   async function userRequest(method, path, { signal, ...opts } = {}) {
