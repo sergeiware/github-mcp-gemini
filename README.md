@@ -21,7 +21,7 @@ Built on [marciob/github-mcp](https://github.com/marciob/github-mcp) (MIT) and h
 | Surgical multi-file patching | Not available (full-file rewrites) | Not available (`commit_files` full-file only) | **`patch_files`** (atomic search-and-replace, fail-closed) |
 | Verified signed commits | Unsigned REST commits | Unsigned REST git-data commits | **GraphQL `createCommitOnBranch`** (GitHub **Verified** badge) |
 | GitHub App auth (per-repo installation) | OAuth App / PAT | Fine-grained PAT only | **GitHub App (RS256 JWT + cached installation token)** or fine-grained PAT |
-| Tool schema size and Gemini compatibility | ~43 verbose tools; dynamic registration issues | 21 flat Gemini-safe tools | **22 flat Gemini-safe tools** (adds `patch_files`) |
+| Tool schema size and Gemini compatibility | ~43 verbose tools; dynamic registration issues | 21 flat Gemini-safe tools | **34 flat Gemini-safe tools** (adds `patch_files`, `create_repo`, Actions/org/packages/projects/discussions) |
 | Setup guide and Gemini Allow automation | Manual | Basic README | **`docs/setup.md`, `scripts/setup.sh`, `scripts/gemini-allow-tools.mjs`** |
 
 Summary of changes from `marciob/github-mcp`:
@@ -34,7 +34,9 @@ Summary of changes from `marciob/github-mcp`:
 
 ## Tools
 
-Read (13):
+See [docs/permissions.md](docs/permissions.md) for the full classic-token scope comparison and exact GitHub App permissions table.
+
+Read (21):
 
 | Tool | What it does |
 |---|---|
@@ -51,11 +53,20 @@ Read (13):
 | `list_issues` | Lists issues. |
 | `get_issue` | Shows an issue with its comments. |
 | `get_repo_settings` | Reads visibility, fork source, archive state, features, merge options, and topics. |
+| `list_workflows` | Lists GitHub Actions workflows in a repository. |
+| `list_workflow_runs` | Lists recent GitHub Actions workflow runs with optional filters. |
+| `get_workflow_run` | Shows one workflow run and its jobs. |
+| `list_org_runners` | Lists organization self-hosted runners (read-only). |
+| `get_org` | Shows organization profile, members, and teams (read-only). |
+| `list_packages` | Lists organization packages by ecosystem (read-only). |
+| `list_projects` | Lists organization or user Projects (v2) via GraphQL (read-only). |
+| `list_discussions` | Lists repository Discussions via GraphQL. |
 
-Write (9, removed when `READ_ONLY=1`):
+Write (13, removed when `READ_ONLY=1`; repository deletion and transfer are unconditionally refused in code):
 
 | Tool | What it does |
 |---|---|
+| `create_repo` | Creates an organization or user repository (private by default; explicit `visibility="public"` for public; supports `auto_init` or template generation). |
 | `patch_files` | Applies exact search-and-replace edits to one or more files in one commit without resending full files. |
 | `commit_files` | Writes one commit with full file contents or deletions; creates the branch if missing. |
 | `create_branch` | Creates a new branch from a ref. |
@@ -65,6 +76,9 @@ Write (9, removed when `READ_ONLY=1`):
 | `merge_pull_request` | Merges with merge, squash, or rebase, pinned to the expected head SHA, or to the current head when none is given. |
 | `create_or_update_issue` | Opens or edits an issue. |
 | `add_comment` | Comments on an issue or pull request. |
+| `trigger_workflow` | Dispatches a `workflow_dispatch` event on a ref. |
+| `rerun_workflow_run` | Reruns a workflow run (all jobs or failed jobs only). |
+| `create_discussion` | Opens a new repository Discussion under a named category. |
 
 Settings (2, enabled only with `ADMIN_TOOLS=1`):
 
@@ -105,6 +119,7 @@ node scripts/gemini-allow-tools.mjs --connector GitHub --cdp-url http://127.0.0.
 | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | App auth | Private GitHub App credentials (recommended; key file must be mode `600`). |
 | `GITHUB_APP_2_ID`, `GITHUB_APP_2_INSTALLATION_ID`, `GITHUB_APP_2_PRIVATE_KEY_FILE` | No | A second private App, for repositories of another account. Continue with `GITHUB_APP_3_…`. A private App installs only on the account that owns it. |
 | `GITHUB_TOKEN_FILE` or `GITHUB_TOKEN` | PAT auth | Fine-grained GitHub PAT (file mode `600` recommended). |
+| `GITHUB_USER_TOKEN_FILE` or `GITHUB_USER_TOKEN` | No | Optional user token (no `delete_repo`) used alongside GitHub App auth for personal user repository creation (`POST /user/repos`). |
 | `VERIFY_COMMITS` | No | `1` to commit via GraphQL `createCommitOnBranch` for GitHub-verified commits (default `1` for App auth, `0` for PAT). |
 | `PROTECTED_BRANCHES` | No | Comma-separated branch patterns protected from force-reset and delete (e.g. `main,release/*`). |
 | `READ_ONLY` | No | `1` to disable all write tools. |
