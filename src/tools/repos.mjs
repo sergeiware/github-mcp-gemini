@@ -18,9 +18,9 @@ export function repoTools(ctx) {
     return cachedUserLogin;
   }
 
-  function checkAllowedOwner(targetOwner) {
-    if (!allowedCreateOwners.length) return;
-    if (!targetOwner || !allowedCreateOwners.includes(targetOwner.toLowerCase())) {
+  function checkAllowedOwner(targetOwner, requireAllowlist) {
+    if (!requireAllowlist && !allowedCreateOwners.length) return;
+    if (!allowedCreateOwners.length || !targetOwner || !allowedCreateOwners.includes(targetOwner.toLowerCase())) {
       throw new ToolError(`Owner "${targetOwner ?? ""}" is not in the server's allowed repository owners list.`);
     }
   }
@@ -106,20 +106,24 @@ export function repoTools(ctx) {
           isOrg = !userLogin || userLogin !== owner.toLowerCase();
         }
 
-        const resolvedTargetOwner = owner ?? (await authenticatedUserLogin(signal));
-        checkAllowedOwner(resolvedTargetOwner);
-
-        if (!isOrg && !gh.hasUserToken) {
+        const useUser = gh.hasUserToken;
+        if (!isOrg && !useUser) {
           throw new ToolError(
             "Creating a personal user repository requires a user token (GITHUB_USER_TOKEN, GITHUB_USER_TOKEN_COMMAND, or GITHUB_TOKEN). " +
               'GitHub App installation tokens can only create organization repositories (pass an organization name in "owner").',
           );
         }
 
-        const useUser = gh.hasUserToken;
-        const post = (path, body) =>
+        if (useUser && !allowedCreateOwners.length) {
+          throw new ToolError("Repository creation with a user token is disabled because no allowed repository owners are configured.");
+        }
+
+        const resolvedTargetOwner = owner ?? (await authenticatedUserLogin(signal));
+        checkAllowedOwner(resolvedTargetOwner, useUser);
+
+        const post = (path, body, targetOwner) =>
           useUser
-            ? gh.userRequest("POST", path, { body, signal })
+            ? gh.userRequest("POST", path, { owner: targetOwner, body, signal })
             : gh.request("POST", path, { body, installation: orgInstallation ?? undefined, signal });
 
         let created;
@@ -133,7 +137,7 @@ export function repoTools(ctx) {
               ...(description !== undefined ? { description } : {}),
             };
             const path = `/repos/${seg(templateOwner)}/${seg(templateRepo)}/generate`;
-            created = (await post(path, body)).data;
+            created = (await post(path, body, resolvedTargetOwner)).data;
           } else if (isOrg) {
             const body = {
               name,
@@ -141,7 +145,7 @@ export function repoTools(ctx) {
               ...(description !== undefined ? { description } : {}),
               ...(autoInit ? { auto_init: true } : {}),
             };
-            created = (await post(`/orgs/${seg(owner)}/repos`, body)).data;
+            created = (await post(`/orgs/${seg(owner)}/repos`, body, owner)).data;
           } else {
             if (owner) {
               const userLogin = await authenticatedUserLogin(signal);
@@ -155,7 +159,7 @@ export function repoTools(ctx) {
               ...(description !== undefined ? { description } : {}),
               ...(autoInit ? { auto_init: true } : {}),
             };
-            created = (await gh.userRequest("POST", "/user/repos", { body, signal })).data;
+            created = (await gh.userRequest("POST", "/user/repos", { owner: resolvedTargetOwner, body, signal })).data;
           }
         } catch (e) {
           if (e.status === 403 && isOrg && !useUser) {

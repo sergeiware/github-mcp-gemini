@@ -16,6 +16,17 @@ const REPO_ROOT_PATH = /^\/repos\/[^/]+\/[^/]+\/?$/;
 const REPO_TRANSFER_PATH = /^\/repos\/[^/]+\/[^/]+\/transfer\/?$/;
 export const FORBIDDEN_USER_SCOPES = ["delete_repo", "admin:org"];
 
+export function ownerFromPath(path) {
+  const clean = String(path ?? "").split("?")[0];
+  const match = /^\/(?:repos|orgs|users)\/([^/]+)(?:\/|$)/.exec(clean);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]).toLowerCase();
+  } catch {
+    return match[1].toLowerCase();
+  }
+}
+
 export function assertSafeRequest(method, path, body = undefined) {
   const m = String(method ?? "GET").toUpperCase();
   const clean = String(path ?? "").split("?")[0];
@@ -134,7 +145,7 @@ export function createGitHubAppAuth({ appId, installationId, privateKey, apiUrl 
 
 // `fetch` can be replaced, for tests. Accepts either a static `token` or a
 // list of `installations` (from createGitHubAppAuth), one for each account.
-export function createGitHub({ token, installations, userToken = null, userTokenProvider = null, apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
+export function createGitHub({ token, installations, userToken = null, userTokenProvider = null, allowedUserTokenOwners = [], apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
   if (!installations && (typeof token !== "string" || token.trim() === "")) throw new Error("no GitHub token");
   const auths = installations ?? [{ id: "token", getToken: async () => token }];
   const userAuth = userTokenProvider
@@ -144,6 +155,8 @@ export function createGitHub({ token, installations, userToken = null, userToken
       : !installations
         ? auths[0]
         : null;
+  const allowedOwners = new Set((allowedUserTokenOwners ?? []).map((o) => String(o).trim().toLowerCase()).filter(Boolean));
+  const isAllowedUserTokenOwner = (owner) => Boolean(owner) && allowedOwners.size > 0 && allowedOwners.has(String(owner).trim().toLowerCase());
   const base = apiUrl.replace(/\/+$/, "");
   let scopeCheckPromise = null;
   let checkedScopes = null;
@@ -207,25 +220,40 @@ export function createGitHub({ token, installations, userToken = null, userToken
   async function request(method, path, { installation, signal, ...opts } = {}) {
     assertSafeRequest(method, path, opts.body);
     if (installation) return send(installation, method, path, { signal, ...opts });
-    const owner = /^\/(?:repos|orgs)\/([^/]+)\//.exec(path)?.[1];
+    const owner = ownerFromPath(path);
     try {
       return await tryEach(owner ? await authsFor(owner, signal) : auths.slice(0, 1), (auth) => send(auth, method, path, { signal, ...opts }));
     } catch (e) {
-      if ((e.status === 404 || e.notFound) && owner && installations && userAuth) {
-        return userRequest(method, path, { signal, ...opts });
+      if ((e.status === 404 || e.notFound) && owner && installations && userAuth && isAllowedUserTokenOwner(owner)) {
+        return userRequest(method, path, { owner, signal, ...opts });
       }
       throw e;
     }
   }
 
-  async function userRequest(method, path, { signal, ...opts } = {}) {
+  async function userRequest(method, path, { owner, signal, ...opts } = {}) {
     assertSafeRequest(method, path, opts.body);
+    const pathOwner = ownerFromPath(path);
+    const explicitOwner = owner ? String(owner).trim().toLowerCase() : null;
+    if (pathOwner && !isAllowedUserTokenOwner(pathOwner)) {
+      throw new GitHubError(403, `Owner "${pathOwner}" is not in the server's allowed user-token owners list`);
+    }
+    if (explicitOwner && !isAllowedUserTokenOwner(explicitOwner)) {
+      throw new GitHubError(403, `Owner "${explicitOwner}" is not in the server's allowed user-token owners list`);
+    }
+    if (!pathOwner && !explicitOwner && allowedOwners.size === 0) {
+      throw new GitHubError(403, "User-token requests are disabled because no allowed repository owners are configured");
+    }
     await checkUserTokenScopes({ signal });
     return send(userAuth, method, path, { signal, ...opts });
   }
 
-  async function userGraphql(query, variables = {}, { signal } = {}) {
-    const r = await userRequest("POST", "/graphql", { body: { query, variables }, signal });
+  async function userGraphql(query, variables = {}, { owner, signal } = {}) {
+    const targetOwner = owner ? String(owner).trim().toLowerCase() : null;
+    if (!targetOwner || !isAllowedUserTokenOwner(targetOwner)) {
+      throw new GitHubError(403, `Owner "${targetOwner ?? ""}" is not in the server's allowed user-token owners list`);
+    }
+    const r = await userRequest("POST", "/graphql", { owner: targetOwner, body: { query, variables }, signal });
     if (Array.isArray(r.data?.errors) && r.data.errors.length) {
       const msg = r.data.errors.map((e) => e.message).filter(Boolean).join("; ") || "GraphQL error";
       throw Object.assign(new GitHubError(422, msg), { notFound: r.data.errors.every((e) => e.type === "NOT_FOUND") });
@@ -295,6 +323,8 @@ export function createGitHub({ token, installations, userToken = null, userToken
     userGraphql,
     checkUserTokenScopes,
     hasUserToken: Boolean(userAuth),
+    isAllowedUserTokenOwner,
+    hasAllowedUserTokenOwners: allowedOwners.size > 0,
     get,
     graphql,
     installations: auths,

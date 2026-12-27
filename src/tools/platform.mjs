@@ -1,5 +1,5 @@
 import { ToolError } from "../rpc.mjs";
-import { seg } from "../github.mjs";
+import { seg, ownerFromPath } from "../github.mjs";
 import { ALWAYS, OWNER, REPO, str, int, bool, oneOf, day } from "./common.mjs";
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
@@ -24,11 +24,38 @@ const RUN_STATUSES = [
   "pending",
 ];
 
+function notificationOwner(n) {
+  if (n?.repository?.owner?.login) return String(n.repository.owner.login).toLowerCase();
+  const full = String(n?.repository?.full_name ?? "");
+  const slash = full.indexOf("/");
+  return slash > 0 ? full.slice(0, slash).toLowerCase() : null;
+}
+
+function gistOwner(g) {
+  if (g?.owner?.login) return String(g.owner.login).toLowerCase();
+  try {
+    const parts = new URL(g?.html_url ?? "").pathname.split("/").filter(Boolean);
+    return parts.length >= 2 ? parts[0].toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function platformTools(ctx) {
-  const { gh, policy, target } = ctx;
-  const req = (method, path, opts) => (gh.hasUserToken ? gh.userRequest(method, path, opts) : gh.request(method, path, opts));
+  const { gh, policy, target, appAuth = false } = ctx;
+  const useUserFor = (owner) => gh.hasUserToken && gh.isAllowedUserTokenOwner(owner);
+  const req = (method, path, opts = {}) => {
+    const targetOwner = opts.owner ?? ownerFromPath(path);
+    if (useUserFor(targetOwner)) return gh.userRequest(method, path, { ...opts, owner: targetOwner });
+    if (appAuth) return gh.request(method, path, opts);
+    return gh.userRequest(method, path, { ...opts, owner: targetOwner });
+  };
   const get = (path, opts) => req("GET", path, opts).then((r) => r.data);
-  const gql = (query, variables, opts) => (gh.hasUserToken ? gh.userGraphql(query, variables, opts) : gh.graphql(query, variables, opts));
+  const gql = (query, variables, opts = {}) => {
+    if (useUserFor(opts.owner)) return gh.userGraphql(query, variables, opts);
+    if (appAuth) return gh.graphql(query, variables, opts);
+    return gh.userGraphql(query, variables, opts);
+  };
 
   function checkOrg(args) {
     const org = str(args, "org", { required: true, max: 100 });
@@ -272,7 +299,8 @@ export function platformTools(ctx) {
         const org = checkOrg(args);
         const packageType = oneOf(args, "package_type", PACKAGE_TYPES);
         const data = await get(`/orgs/${seg(org)}/packages`, { query: { package_type: packageType, per_page: 50 }, signal });
-        const items = Array.isArray(data) ? data : [];
+        const raw = Array.isArray(data) ? data : [];
+        const items = gh.hasUserToken ? raw.filter((p) => !p?.owner?.login || gh.isAllowedUserTokenOwner(p.owner.login)) : raw;
         if (items.length === 0) return `No ${packageType} packages found for ${org}.`;
         return [
           `${packageType} packages in ${org} (${items.length}):`,
@@ -402,7 +430,7 @@ export function platformTools(ctx) {
       async run(args, { signal }) {
         const perPage = int(args, "limit", { min: 1, max: 30 }) ?? 10;
         const data = (await gh.userRequest("GET", "/gists", { query: { per_page: perPage }, signal })).data;
-        const items = Array.isArray(data) ? data : [];
+        const items = (Array.isArray(data) ? data : []).filter((g) => gh.isAllowedUserTokenOwner(gistOwner(g)));
         if (items.length === 0) return "No gists found.";
         return [
           `Gists (${items.length}):`,
@@ -426,7 +454,7 @@ export function platformTools(ctx) {
         const all = bool(args, "all");
         const perPage = int(args, "limit", { min: 1, max: 30 }) ?? 10;
         const data = (await gh.userRequest("GET", "/notifications", { query: { all: all ? "true" : undefined, per_page: perPage }, signal })).data;
-        const items = Array.isArray(data) ? data : [];
+        const items = (Array.isArray(data) ? data : []).filter((n) => gh.isAllowedUserTokenOwner(notificationOwner(n)));
         if (items.length === 0) return all ? "No notifications found." : "No unread notifications.";
         return [
           `Notifications (${items.length}):`,

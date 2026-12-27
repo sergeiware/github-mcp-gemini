@@ -59,16 +59,18 @@ export function instructions({ readOnly, adminTools: admin }) {
 export function createApp({ config, fetch = globalThis.fetch }) {
   const userAgent = `github-mcp-gemini/${packageVersion()}`;
   const userTokenProvider = config.githubUserTokenCommand ? tokenCommandProvider(config.githubUserTokenCommand) : null;
+  const allowedUserTokenOwners = config.allowedUserTokenOwners ?? config.allowedCreateOwners ?? [];
   const gh = config.githubApps
     ? createGitHub({
         installations: config.githubApps.map((app) => createGitHubAppAuth({ ...app, apiUrl: config.githubApiUrl, fetch, userAgent })),
         userToken: config.githubUserToken ?? null,
         userTokenProvider,
+        allowedUserTokenOwners,
         apiUrl: config.githubApiUrl,
         fetch,
         userAgent,
       })
-    : createGitHub({ token: config.githubToken, userTokenProvider, apiUrl: config.githubApiUrl, fetch, userAgent });
+    : createGitHub({ token: config.githubToken, userTokenProvider, allowedUserTokenOwners, apiUrl: config.githubApiUrl, fetch, userAgent });
   const policy = createPolicy({ protectedBranches: config.protectedBranches });
   const ctx = toolContext({
     gh,
@@ -77,7 +79,7 @@ export function createApp({ config, fetch = globalThis.fetch }) {
     verifyCommits: Boolean(config.verifyCommits),
     protectDefaultBranch: Boolean(config.protectDefaultBranch),
     allowForcePush: config.allowForcePush !== false,
-    allowedCreateOwners: config.allowedCreateOwners ?? [],
+    allowedCreateOwners: allowedUserTokenOwners,
   });
   ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, tokenFor: gh.tokenFor });
   const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...repoTools(ctx), ...platformTools(ctx), ...adminTools(ctx)];
