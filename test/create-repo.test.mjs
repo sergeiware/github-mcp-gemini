@@ -118,17 +118,52 @@ test("create_repo with GitHub App auth creates org repos with installation token
   assert.match(userOk.content[0].text, /Created alice\/user-repo \(private\)/);
 });
 
-test("server policy unconditionally refuses repo deletion, repo transfer, and unconfirmed archival", async () => {
+test("server policy unconditionally refuses repo deletion, repo transfer, archival, and making private repos public", async () => {
   const { tools, client, gh, call } = setup({ "GET /repos/alice/app": { body: { full_name: "alice/app", archived: false } } }, { adminTools: true });
   const names = tools.map((t) => t.name);
   assert.ok(!names.some((n) => /delete_repo|transfer_repo/.test(n)));
 
   await assert.rejects(() => client.request("DELETE", "/repos/alice/app"), /Repository deletion is disabled/);
   await assert.rejects(() => client.request("POST", "/repos/alice/app/transfer", { body: { new_owner: "bob" } }), /Repository transfer is disabled/);
+  await assert.rejects(() => client.request("PATCH", "/repos/alice/app", { body: { archived: true } }), /Repository archival is disabled/);
+  await assert.rejects(() => client.request("PATCH", "/repos/alice/app", { body: { visibility: "public" } }), /Making a repository public is disabled/);
+  await assert.rejects(() => client.request("PATCH", "/repos/alice/app", { body: { private: false } }), /Making a repository public is disabled/);
   await assert.rejects(() => client.userRequest("DELETE", "/repos/alice/app"), /Repository deletion is disabled/);
   assert.equal(gh.calls.length, 0);
 
-  const archiveRes = await call("update_repo_settings", { owner: "alice", repo: "app", archived: true });
+  const archiveRes = await call("update_repo_settings", { owner: "alice", repo: "app", archived: true, confirm: "alice/app" });
   assert.equal(archiveRes.isError, true);
-  assert.match(archiveRes.content[0].text, /confirm set to "alice\/app"/);
+  assert.match(archiveRes.content[0].text, /Archiving a repository is disabled/);
+});
+
+test("create_repo enforces ALLOWED_CREATE_OWNERS and refuses user tokens with delete_repo or admin:org scope", async () => {
+  const allowed = setup(
+    {
+      "GET /user": { body: { login: "alice" }, headers: { "x-oauth-scopes": "repo, workflow" } },
+      "POST /orgs/acme/repos": { status: 201, body: { full_name: "acme/ok", private: true, visibility: "private", html_url: "https://github.com/acme/ok" } },
+    },
+    { allowedCreateOwners: ["acme", "alice"] },
+  );
+  const blockedOwner = await allowed.call("create_repo", { owner: "other-org", name: "nope" });
+  assert.equal(blockedOwner.isError, true);
+  assert.match(blockedOwner.content[0].text, /not in the server's allowed repository owners list/);
+  const okOwner = await allowed.call("create_repo", { owner: "acme", name: "ok" });
+  assert.equal(okOwner.isError, false, okOwner.content[0].text);
+
+  const withDelete = setup({
+    "GET /user": { body: { login: "alice" }, headers: { "x-oauth-scopes": "repo, delete_repo" } },
+    "POST /orgs/acme/repos": { status: 201, body: { full_name: "acme/bad", private: true } },
+  });
+  const refusedDelete = await withDelete.call("create_repo", { owner: "acme", name: "bad" });
+  assert.equal(refusedDelete.isError, true);
+  assert.match(refusedDelete.content[0].text, /forbidden scope\(s\): delete_repo/);
+  assert.equal(withDelete.gh.calls.filter((c) => c.key === "POST /orgs/acme/repos").length, 0);
+
+  const withAdminOrg = setup({
+    "GET /user": { body: { login: "alice" }, headers: { "x-oauth-scopes": "repo, admin:org" } },
+    "POST /orgs/acme/repos": { status: 201, body: { full_name: "acme/bad2", private: true } },
+  });
+  const refusedAdmin = await withAdminOrg.call("create_repo", { owner: "acme", name: "bad2" });
+  assert.equal(refusedAdmin.isError, true);
+  assert.match(refusedAdmin.content[0].text, /forbidden scope\(s\): admin:org/);
 });

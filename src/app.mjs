@@ -1,6 +1,26 @@
 // Puts the parts together: GitHub client, policy, tools, MCP server.
 import fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { ICONS } from "./icon.mjs";
+
+const execFileAsync = promisify(execFile);
+
+function tokenCommandProvider(command) {
+  const parts = String(command).trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return null;
+  const [bin, ...args] = parts;
+  return async ({ signal } = {}) => {
+    try {
+      const { stdout } = await execFileAsync(bin, args, { timeout: 10_000, maxBuffer: 64 * 1024, signal });
+      const tok = stdout.trim();
+      if (!tok) throw new Error("empty token output");
+      return tok;
+    } catch {
+      throw new Error("Could not read GitHub user token from configured command");
+    }
+  };
+}
 import { createServer } from "./rpc.mjs";
 import { createGitHub, createGitHubAppAuth } from "./github.mjs";
 import { createPolicy } from "./policy.mjs";
@@ -38,15 +58,17 @@ export function instructions({ readOnly, adminTools: admin }) {
 
 export function createApp({ config, fetch = globalThis.fetch }) {
   const userAgent = `github-mcp-gemini/${packageVersion()}`;
+  const userTokenProvider = config.githubUserTokenCommand ? tokenCommandProvider(config.githubUserTokenCommand) : null;
   const gh = config.githubApps
     ? createGitHub({
         installations: config.githubApps.map((app) => createGitHubAppAuth({ ...app, apiUrl: config.githubApiUrl, fetch, userAgent })),
         userToken: config.githubUserToken ?? null,
+        userTokenProvider,
         apiUrl: config.githubApiUrl,
         fetch,
         userAgent,
       })
-    : createGitHub({ token: config.githubToken, apiUrl: config.githubApiUrl, fetch, userAgent });
+    : createGitHub({ token: config.githubToken, userTokenProvider, apiUrl: config.githubApiUrl, fetch, userAgent });
   const policy = createPolicy({ protectedBranches: config.protectedBranches });
   const ctx = toolContext({
     gh,
@@ -55,6 +77,7 @@ export function createApp({ config, fetch = globalThis.fetch }) {
     verifyCommits: Boolean(config.verifyCommits),
     protectDefaultBranch: Boolean(config.protectDefaultBranch),
     allowForcePush: config.allowForcePush !== false,
+    allowedCreateOwners: config.allowedCreateOwners ?? [],
   });
   ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, tokenFor: gh.tokenFor });
   const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...repoTools(ctx), ...platformTools(ctx), ...adminTools(ctx)];

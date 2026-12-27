@@ -26,6 +26,9 @@ const RUN_STATUSES = [
 
 export function platformTools(ctx) {
   const { gh, policy, target } = ctx;
+  const req = (method, path, opts) => (gh.hasUserToken ? gh.userRequest(method, path, opts) : gh.request(method, path, opts));
+  const get = (path, opts) => req("GET", path, opts).then((r) => r.data);
+  const gql = (query, variables, opts) => (gh.hasUserToken ? gh.userGraphql(query, variables, opts) : gh.graphql(query, variables, opts));
 
   function checkOrg(args) {
     const org = str(args, "org", { required: true, max: 100 });
@@ -46,7 +49,7 @@ export function platformTools(ctx) {
       annotations: READ,
       async run(args, { signal }) {
         const { owner, repo, base } = target(args);
-        const data = await gh.get(`${base}/actions/workflows`, { query: { per_page: 50 }, signal });
+        const data = await get(`${base}/actions/workflows`, { query: { per_page: 50 }, signal });
         const list = data?.workflows ?? [];
         if (list.length === 0) return `No workflows in ${owner}/${repo}.`;
         return [
@@ -79,7 +82,7 @@ export function platformTools(ctx) {
         const status = args.status !== undefined && args.status !== "" ? oneOf(args, "status", RUN_STATUSES) : undefined;
         const perPage = int(args, "limit", { min: 1, max: 30 }) ?? 10;
         const path = workflowId ? `${base}/actions/workflows/${seg(workflowId)}/runs` : `${base}/actions/runs`;
-        const data = await gh.get(path, { query: { branch, status, per_page: perPage }, signal });
+        const data = await get(path, { query: { branch, status, per_page: perPage }, signal });
         const runs = data?.workflow_runs ?? [];
         if (runs.length === 0) return `No matching workflow runs in ${owner}/${repo}.`;
         return [
@@ -110,8 +113,8 @@ export function platformTools(ctx) {
         const runId = int(args, "run_id", { min: 1, max: Number.MAX_SAFE_INTEGER });
         if (!runId) throw new ToolError('"run_id" is required');
         const [run, jobsData] = await Promise.all([
-          gh.get(`${base}/actions/runs/${runId}`, { signal }),
-          gh.get(`${base}/actions/runs/${runId}/jobs`, { query: { per_page: 50 }, signal }),
+          get(`${base}/actions/runs/${runId}`, { signal }),
+          get(`${base}/actions/runs/${runId}/jobs`, { query: { per_page: 50 }, signal }),
         ]);
         const jobs = jobsData?.jobs ?? [];
         const lines = [
@@ -163,7 +166,7 @@ export function platformTools(ctx) {
           }
           inputs = parsed;
         }
-        await gh.request("POST", `${base}/actions/workflows/${seg(workflowId)}/dispatches`, {
+        await req("POST", `${base}/actions/workflows/${seg(workflowId)}/dispatches`, {
           body: { ref, ...(inputs ? { inputs } : {}) },
           signal,
         });
@@ -192,7 +195,7 @@ export function platformTools(ctx) {
         if (!runId) throw new ToolError('"run_id" is required');
         const failedOnly = bool(args, "failed_only");
         const suffix = failedOnly ? "rerun-failed-jobs" : "rerun";
-        await gh.request("POST", `${base}/actions/runs/${runId}/${suffix}`, { body: {}, signal });
+        await req("POST", `${base}/actions/runs/${runId}/${suffix}`, { body: {}, signal });
         return `Requested ${failedOnly ? "failed-job rerun" : "rerun"} for workflow run #${runId} in ${owner}/${repo}.`;
       },
     },
@@ -208,7 +211,7 @@ export function platformTools(ctx) {
       annotations: READ,
       async run(args, { signal }) {
         const org = checkOrg(args);
-        const data = await gh.get(`/orgs/${seg(org)}/actions/runners`, { query: { per_page: 100 }, signal });
+        const data = await get(`/orgs/${seg(org)}/actions/runners`, { query: { per_page: 100 }, signal });
         const runners = data?.runners ?? [];
         if (runners.length === 0) return `No self-hosted runners registered for ${org}.`;
         return [
@@ -233,9 +236,9 @@ export function platformTools(ctx) {
       async run(args, { signal }) {
         const org = checkOrg(args);
         const [info, members, teams] = await Promise.all([
-          gh.get(`/orgs/${seg(org)}`, { signal }),
-          gh.get(`/orgs/${seg(org)}/members`, { query: { per_page: 50 }, signal }).catch(() => null),
-          gh.get(`/orgs/${seg(org)}/teams`, { query: { per_page: 50 }, signal }).catch(() => null),
+          get(`/orgs/${seg(org)}`, { signal }),
+          get(`/orgs/${seg(org)}/members`, { query: { per_page: 50 }, signal }).catch(() => null),
+          get(`/orgs/${seg(org)}/teams`, { query: { per_page: 50 }, signal }).catch(() => null),
         ]);
         const lines = [
           `Organization: ${info.login}${info.name ? ` (${info.name})` : ""}`,
@@ -268,7 +271,7 @@ export function platformTools(ctx) {
       async run(args, { signal }) {
         const org = checkOrg(args);
         const packageType = oneOf(args, "package_type", PACKAGE_TYPES);
-        const data = await gh.get(`/orgs/${seg(org)}/packages`, { query: { package_type: packageType, per_page: 50 }, signal });
+        const data = await get(`/orgs/${seg(org)}/packages`, { query: { package_type: packageType, per_page: 50 }, signal });
         const items = Array.isArray(data) ? data : [];
         if (items.length === 0) return `No ${packageType} packages found for ${org}.`;
         return [
@@ -296,7 +299,7 @@ export function platformTools(ctx) {
         const ownerType = oneOf(args, "owner_type", ["org", "user"], "org");
         const field = ownerType === "user" ? "user" : "organization";
         const query = `query($login: String!) { ${field}(login: $login) { projectsV2(first: 20) { nodes { number title closed url } } } }`;
-        const data = await gh.graphql(query, { login: owner }, { owner, signal });
+        const data = await gql(query, { login: owner }, { owner, signal });
         const nodes = data?.[field]?.projectsV2?.nodes ?? [];
         if (nodes.length === 0) return `No Projects (v2) found for ${owner}.`;
         return [
@@ -329,7 +332,7 @@ export function platformTools(ctx) {
             }
           }
         }`;
-        const data = await gh.graphql(query, { owner, repo, first }, { owner, signal });
+        const data = await gql(query, { owner, repo, first }, { owner, signal });
         const nodes = data?.repository?.discussions?.nodes ?? [];
         if (nodes.length === 0) return `No discussions in ${owner}/${repo}.`;
         return [
@@ -366,7 +369,7 @@ export function platformTools(ctx) {
             discussionCategories(first: 25) { nodes { id name slug } }
           }
         }`;
-        const info = await gh.graphql(lookup, { owner, repo }, { owner, signal });
+        const info = await gql(lookup, { owner, repo }, { owner, signal });
         const repoId = info?.repository?.id;
         const cats = info?.repository?.discussionCategories?.nodes ?? [];
         const wanted = category.trim().toLowerCase();
@@ -380,9 +383,55 @@ export function platformTools(ctx) {
             discussion { number title url }
           }
         }`;
-        const created = await gh.graphql(mutation, { repositoryId: repoId, categoryId: match.id, title, body }, { owner, signal });
+        const created = await gql(mutation, { repositoryId: repoId, categoryId: match.id, title, body }, { owner, signal });
         const d = created?.createDiscussion?.discussion;
         return `Created discussion #${d.number}: ${d.title}\n${d.url}`;
+      },
+    },
+    {
+      name: "list_gists",
+      title: "List gists",
+      description: `Lists the authenticated user's gists (read-only; requires a user token). ${ALWAYS}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          limit: { type: "integer", description: "Number of gists to return (1 to 30, default 10)." },
+        },
+      },
+      annotations: READ,
+      async run(args, { signal }) {
+        const perPage = int(args, "limit", { min: 1, max: 30 }) ?? 10;
+        const data = (await gh.userRequest("GET", "/gists", { query: { per_page: perPage }, signal })).data;
+        const items = Array.isArray(data) ? data : [];
+        if (items.length === 0) return "No gists found.";
+        return [
+          `Gists (${items.length}):`,
+          ...items.map((g) => `- ${g.id}  (${g.public ? "public" : "secret"})  ${g.description || Object.keys(g.files ?? {}).join(", ") || "untitled"}  ${g.html_url}`),
+        ].join("\n");
+      },
+    },
+    {
+      name: "list_notifications",
+      title: "List GitHub notifications",
+      description: `Lists the authenticated user's GitHub notifications (read-only; requires a user token). ${ALWAYS}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          all: { type: "boolean", description: "true to include read notifications (default false: unread only)." },
+          limit: { type: "integer", description: "Number of notifications to return (1 to 30, default 10)." },
+        },
+      },
+      annotations: READ,
+      async run(args, { signal }) {
+        const all = bool(args, "all");
+        const perPage = int(args, "limit", { min: 1, max: 30 }) ?? 10;
+        const data = (await gh.userRequest("GET", "/notifications", { query: { all: all ? "true" : undefined, per_page: perPage }, signal })).data;
+        const items = Array.isArray(data) ? data : [];
+        if (items.length === 0) return all ? "No notifications found." : "No unread notifications.";
+        return [
+          `Notifications (${items.length}):`,
+          ...items.map((n) => `- [${n.reason ?? "update"}] ${n.repository?.full_name ?? "?"}: ${n.subject?.title ?? "?"} (${day(n.updated_at)})`),
+        ].join("\n");
       },
     },
   ];

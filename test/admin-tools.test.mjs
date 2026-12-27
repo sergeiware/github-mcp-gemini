@@ -68,11 +68,15 @@ test("a safe setting needs no confirm", async () => {
   assert.match(r.content[0].text, /has_wiki: false -> true/);
 });
 
-test("archive goes last, in its own call", async () => {
-  const { call, writes } = setup({ [`GET ${R}`]: { body: repo() }, [`PATCH ${R}`]: { body: repo({ archived: true }) } });
-  const r = await call("update_repo_settings", { archived: true, description: "old", confirm: "alice/app" });
-  assert.equal(r.isError, false, r.content[0].text);
-  assert.deepEqual(writes().map((c) => JSON.parse(c.init.body)), [{ description: "old" }, { archived: true }]);
+test("archive and making a repository public are refused by policy", async () => {
+  const { call, writes } = setup({ [`GET ${R}`]: { body: repo() } });
+  const arch = await call("update_repo_settings", { archived: true, description: "old", confirm: "alice/app" });
+  assert.equal(arch.isError, true);
+  assert.match(arch.content[0].text, /Archiving a repository is disabled/);
+  const pub = await call("update_repo_settings", { visibility: "public", confirm: "alice/app" });
+  assert.equal(pub.isError, true);
+  assert.match(pub.content[0].text, /Making a repository public is disabled/);
+  assert.equal(writes().length, 0);
 });
 
 test("a 422 on a public fork explains how to leave the fork network", async () => {
