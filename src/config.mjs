@@ -46,6 +46,7 @@ export function loadConfig(env = process.env) {
   const githubToken = secret(env, "GITHUB_TOKEN");
   const githubApps = appsOf(env);
   const hasApp = githubApps.length > 0;
+  const githubUserToken = secret(env, "GITHUB_USER_TOKEN") || (hasApp ? githubToken : null);
   if (!githubToken && !hasApp) {
     throw new Error("set GITHUB_TOKEN_FILE (mode 600) or GITHUB_TOKEN, or configure GitHub App auth (GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY_FILE)");
   }
@@ -86,6 +87,7 @@ export function loadConfig(env = process.env) {
 
   return {
     githubToken,
+    githubUserToken,
     githubApps: hasApp ? githubApps : null,
     githubApiUrl: env.GITHUB_API_URL || "https://api.github.com",
     githubCloneUrl: env.GITHUB_CLONE_URL || "https://github.com",

@@ -1,0 +1,134 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { createApp } from "../src/app.mjs";
+import { fakeGitHub, config } from "./fake-github.mjs";
+
+const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const PEM = privateKey.export({ type: "pkcs8", format: "pem" });
+
+function setup(routes, extra = {}) {
+  const gh = fakeGitHub(routes);
+  const { server, gh: client, tools } = createApp({ config: config(extra), fetch: gh.fetch });
+  const call = async (name, args) =>
+    (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).result;
+  return { call, gh, client, tools };
+}
+
+test("create_repo is enabled by default and removed in READ_ONLY mode", () => {
+  assert.ok(setup({}).tools.some((t) => t.name === "create_repo"));
+  assert.ok(!setup({}, { readOnly: true }).tools.some((t) => t.name === "create_repo"));
+});
+
+test("create_repo creates a private organization repository by default", async () => {
+  const { call, gh } = setup({
+    "GET /user": { body: { login: "alice" } },
+    "POST /orgs/acme/repos": (_u, init) => {
+      const body = JSON.parse(init.body);
+      return {
+        status: 201,
+        body: { full_name: `acme/${body.name}`, private: body.private, visibility: body.private ? "private" : "public", default_branch: "main", description: body.description, html_url: `https://github.com/acme/${body.name}` },
+      };
+    },
+  });
+
+  const r = await call("create_repo", { owner: "acme", name: "demo", description: "Example repo", auto_init: true });
+  assert.equal(r.isError, false, r.content[0].text);
+  assert.match(r.content[0].text, /Created acme\/demo \(private\)/);
+  assert.match(r.content[0].text, /https:\/\/github\.com\/acme\/demo/);
+  const sent = JSON.parse(gh.calls.find((c) => c.key === "POST /orgs/acme/repos").init.body);
+  assert.deepEqual(sent, { name: "demo", private: true, description: "Example repo", auto_init: true });
+});
+
+test("create_repo creates a public repository only when visibility is explicitly public", async () => {
+  const { call, gh } = setup({
+    "GET /user": { body: { login: "alice" } },
+    "POST /orgs/acme/repos": (_u, init) => {
+      const body = JSON.parse(init.body);
+      return { status: 201, body: { full_name: `acme/${body.name}`, private: body.private, visibility: "public", html_url: `https://github.com/acme/${body.name}` } };
+    },
+  });
+
+  const r = await call("create_repo", { owner: "acme", name: "open-lib", visibility: "PUBLIC" });
+  assert.equal(r.isError, false, r.content[0].text);
+  assert.match(r.content[0].text, /Created acme\/open-lib \(public\)/);
+  const sent = JSON.parse(gh.calls.find((c) => c.key === "POST /orgs/acme/repos").init.body);
+  assert.equal(sent.private, false);
+});
+
+test("create_repo creates a user repository via POST /user/repos when owner is omitted or matches user", async () => {
+  const { call, gh } = setup({
+    "GET /user": { body: { login: "alice" } },
+    "POST /user/repos": (_u, init) => {
+      const body = JSON.parse(init.body);
+      return { status: 201, body: { full_name: `alice/${body.name}`, private: body.private, visibility: "private", html_url: `https://github.com/alice/${body.name}` } };
+    },
+  });
+
+  const r1 = await call("create_repo", { name: "personal-a" });
+  assert.equal(r1.isError, false, r1.content[0].text);
+  assert.match(r1.content[0].text, /Created alice\/personal-a \(private\)/);
+
+  const r2 = await call("create_repo", { owner: "alice", name: "personal-b" });
+  assert.equal(r2.isError, false, r2.content[0].text);
+  assert.equal(gh.calls.filter((c) => c.key === "POST /user/repos").length, 2);
+});
+
+test("create_repo supports generating from a template and refuses invalid template combinations", async () => {
+  const { call, gh } = setup({
+    "GET /user": { body: { login: "alice" } },
+    "POST /repos/acme/starter/generate": (_u, init) => {
+      const body = JSON.parse(init.body);
+      return { status: 201, body: { full_name: `${body.owner}/${body.name}`, private: body.private, visibility: "private", html_url: `https://github.com/${body.owner}/${body.name}` } };
+    },
+  });
+
+  const badPartial = await call("create_repo", { owner: "acme", name: "from-tpl", template_owner: "acme" });
+  assert.equal(badPartial.isError, true);
+
+  const badMix = await call("create_repo", { owner: "acme", name: "from-tpl", template_owner: "acme", template_repo: "starter", auto_init: true });
+  assert.equal(badMix.isError, true);
+
+  const ok = await call("create_repo", { owner: "acme", name: "from-tpl", template_owner: "acme", template_repo: "starter" });
+  assert.equal(ok.isError, false, ok.content[0].text);
+  assert.match(ok.content[0].text, /Template: acme\/starter/);
+  const sent = JSON.parse(gh.calls.find((c) => c.key === "POST /repos/acme/starter/generate").init.body);
+  assert.deepEqual(sent, { owner: "acme", name: "from-tpl", private: true });
+});
+
+test("create_repo with GitHub App auth creates org repos with installation token and requires userToken for user repos", async () => {
+  const routes = {
+    "POST /app/installations/100/access_tokens": { status: 201, body: { token: "inst-token", expires_at: new Date(Date.now() + 3600_000).toISOString() } },
+    "GET /app/installations/100": { body: { id: 100, account: { login: "acme", type: "Organization" } } },
+    "POST /orgs/acme/repos": { status: 201, body: { full_name: "acme/org-repo", private: true, visibility: "private", html_url: "https://github.com/acme/org-repo" } },
+    "GET /user": { body: { login: "alice" } },
+    "POST /user/repos": { status: 201, body: { full_name: "alice/user-repo", private: true, visibility: "private", html_url: "https://github.com/alice/user-repo" } },
+  };
+  const appOnly = setup(routes, { githubToken: null, githubApps: [{ appId: "1", installationId: "100", privateKey: PEM }] });
+  const orgRes = await appOnly.call("create_repo", { owner: "acme", name: "org-repo" });
+  assert.equal(orgRes.isError, false, orgRes.content[0].text);
+
+  const userFail = await appOnly.call("create_repo", { name: "user-repo" });
+  assert.equal(userFail.isError, true);
+  assert.match(userFail.content[0].text, /requires a user token/i);
+
+  const withUser = setup(routes, { githubToken: null, githubUserToken: "user-pat-test", githubApps: [{ appId: "1", installationId: "100", privateKey: PEM }] });
+  const userOk = await withUser.call("create_repo", { name: "user-repo" });
+  assert.equal(userOk.isError, false, userOk.content[0].text);
+  assert.match(userOk.content[0].text, /Created alice\/user-repo \(private\)/);
+});
+
+test("server policy unconditionally refuses repo deletion, repo transfer, and unconfirmed archival", async () => {
+  const { tools, client, gh, call } = setup({ "GET /repos/alice/app": { body: { full_name: "alice/app", archived: false } } }, { adminTools: true });
+  const names = tools.map((t) => t.name);
+  assert.ok(!names.some((n) => /delete_repo|transfer_repo/.test(n)));
+
+  await assert.rejects(() => client.request("DELETE", "/repos/alice/app"), /Repository deletion is disabled/);
+  await assert.rejects(() => client.request("POST", "/repos/alice/app/transfer", { body: { new_owner: "bob" } }), /Repository transfer is disabled/);
+  await assert.rejects(() => client.userRequest("DELETE", "/repos/alice/app"), /Repository deletion is disabled/);
+  assert.equal(gh.calls.length, 0);
+
+  const archiveRes = await call("update_repo_settings", { owner: "alice", repo: "app", archived: true });
+  assert.equal(archiveRes.isError, true);
+  assert.match(archiveRes.content[0].text, /confirm set to "alice\/app"/);
+});

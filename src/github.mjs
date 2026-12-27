@@ -12,6 +12,19 @@ import crypto from "node:crypto";
 const API_VERSION = "2022-11-28";
 const REQUEST_TIMEOUT_MS = 25_000;
 const REFRESH_MARGIN_MS = 5 * 60_000;
+const REPO_ROOT_PATH = /^\/repos\/[^/]+\/[^/]+\/?$/;
+const REPO_TRANSFER_PATH = /^\/repos\/[^/]+\/[^/]+\/transfer\/?$/;
+
+export function assertSafeRequest(method, path) {
+  const m = String(method ?? "GET").toUpperCase();
+  const clean = String(path ?? "").split("?")[0];
+  if (m === "DELETE" && REPO_ROOT_PATH.test(clean)) {
+    throw new GitHubError(403, "Repository deletion is disabled by server policy");
+  }
+  if (m === "POST" && REPO_TRANSFER_PATH.test(clean)) {
+    throw new GitHubError(403, "Repository transfer is disabled by server policy");
+  }
+}
 
 export class GitHubError extends Error {
   constructor(status, message, hint = "") {
@@ -55,6 +68,7 @@ export function createGitHubAppAuth({ appId, installationId, privateKey, apiUrl 
   let cached = null;
   let expiresAt = 0;
   let login = null;
+  let accountType = null;
 
   // A call that the App itself makes, with its JWT.
   async function asApp(method, path, what, signal) {
@@ -93,19 +107,28 @@ export function createGitHubAppAuth({ appId, installationId, privateKey, apiUrl 
   }
 
   // The account that the installation belongs to, in lower case.
-  async function account({ signal } = {}) {
-    login ??= (await asApp("GET", "", "lookup", signal)).account.login.toLowerCase();
-    return login;
+  async function accountInfo({ signal } = {}) {
+    if (!login) {
+      const info = await asApp("GET", "", "lookup", signal);
+      login = info.account.login.toLowerCase();
+      accountType = info.account.type ?? null;
+    }
+    return { login, type: accountType };
   }
 
-  return { id: String(installationId), getToken, account };
+  async function account({ signal } = {}) {
+    return (await accountInfo({ signal })).login;
+  }
+
+  return { id: String(installationId), getToken, account, accountInfo };
 }
 
 // `fetch` can be replaced, for tests. Accepts either a static `token` or a
 // list of `installations` (from createGitHubAppAuth), one for each account.
-export function createGitHub({ token, installations, apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
+export function createGitHub({ token, installations, userToken = null, apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
   if (!installations && (typeof token !== "string" || token.trim() === "")) throw new Error("no GitHub token");
   const auths = installations ?? [{ id: "token", getToken: async () => token }];
+  const userAuth = userToken ? { id: "user-token", getToken: async () => userToken } : !installations ? auths[0] : null;
   const base = apiUrl.replace(/\/+$/, "");
 
   // The installations to use for an owner: its own first, then the others.
@@ -134,12 +157,22 @@ export function createGitHub({ token, installations, apiUrl = "https://api.githu
   // Returns { status, headers, data }. `data` is JSON, text, or a Buffer.
   // `installation` (from `installations`) skips the choice by owner.
   async function request(method, path, { installation, signal, ...opts } = {}) {
+    assertSafeRequest(method, path);
     if (installation) return send(installation, method, path, { signal, ...opts });
-    const owner = /^\/repos\/([^/]+)\//.exec(path)?.[1];
+    const owner = /^\/(?:repos|orgs)\/([^/]+)\//.exec(path)?.[1];
     return tryEach(owner ? await authsFor(owner, signal) : auths.slice(0, 1), (auth) => send(auth, method, path, { signal, ...opts }));
   }
 
+  async function userRequest(method, path, { signal, ...opts } = {}) {
+    assertSafeRequest(method, path);
+    if (!userAuth) {
+      throw new GitHubError(403, "This operation requires a user token (GITHUB_USER_TOKEN or GITHUB_TOKEN)");
+    }
+    return send(userAuth, method, path, { signal, ...opts });
+  }
+
   async function send(auth, method, path, { query, body, accept = "application/vnd.github+json", as = "json", signal } = {}) {
+    assertSafeRequest(method, path);
     const activeToken = await auth.getToken({ signal });
     const url = new URL(base + path);
     for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
@@ -194,7 +227,16 @@ export function createGitHub({ token, installations, apiUrl = "https://api.githu
 
   const get = (path, opts) => request("GET", path, opts).then((r) => r.data);
 
-  return { request, get, graphql, installations: auths, authsFor, tokenFor: async (owner) => (await authsFor(owner))[0].getToken() };
+  return {
+    request,
+    userRequest,
+    hasUserToken: Boolean(userAuth),
+    get,
+    graphql,
+    installations: auths,
+    authsFor,
+    tokenFor: async (owner) => (await authsFor(owner))[0].getToken(),
+  };
 }
 
 // One part of a path, for a URL. A path of a file keeps its slashes.
