@@ -9,7 +9,7 @@ const PEM = privateKey.export({ type: "pkcs8", format: "pem" });
 
 function setup(routes, extra = {}) {
   const gh = fakeGitHub(routes);
-  const { server, gh: client, tools } = createApp({ config: config(extra), fetch: gh.fetch });
+  const { server, gh: client, tools } = createApp({ config: config({ allowedCreateOwners: ["acme", "alice"], ...extra }), fetch: gh.fetch });
   const call = async (name, args) =>
     (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).result;
   return { call, gh, client, tools };
@@ -186,4 +186,72 @@ test("repo reads fall back to scope-checked user token when App installation ret
   const r = await app.call("get_repo_settings", { owner: "acme", repo: "brand-new" });
   assert.equal(r.isError, false, r.content[0].text);
   assert.match(r.content[0].text, /acme\/brand-new\s+visibility: private/);
+});
+
+test("404 fallback never calls the user token for another owner (reads or writes) and fails closed when allowlist is empty", async () => {
+  const routes = {
+    "POST /app/installations/100/access_tokens": { status: 201, body: { token: "inst-token", expires_at: new Date(Date.now() + 3600_000).toISOString() } },
+    "GET /app/installations/100": { body: { id: 100, account: { login: "acme", type: "Organization" } } },
+    "GET /user": { body: { login: "alice" }, headers: { "x-oauth-scopes": "repo" } },
+    "GET /repos/other-org/secret": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token"
+        ? { status: 404, body: { message: "Not Found" } }
+        : { body: { full_name: "other-org/secret", private: true, default_branch: "main" } },
+    "GET /repos/other-org/secret/topics": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token" ? { status: 404, body: { message: "Not Found" } } : { body: { names: [] } },
+    "POST /repos/other-org/secret/issues": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token"
+        ? { status: 404, body: { message: "Not Found" } }
+        : { status: 201, body: { number: 1, title: "leak", html_url: "https://github.com/other-org/secret/issues/1" } },
+    "GET /repos/acme/brand-new": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token"
+        ? { status: 404, body: { message: "Not Found" } }
+        : { body: { full_name: "acme/brand-new", private: true, default_branch: "main" } },
+    "GET /repos/acme/brand-new/topics": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token" ? { status: 404, body: { message: "Not Found" } } : { body: { names: [] } },
+    "POST /repos/acme/brand-new/issues": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token"
+        ? { status: 404, body: { message: "Not Found" } }
+        : { status: 201, body: { number: 2, title: "ok", html_url: "https://github.com/acme/brand-new/issues/2" } },
+  };
+  const userCalls = (gh) => gh.calls.filter((c) => c.init?.headers?.authorization === "Bearer user-pat-test");
+
+  const scoped = setup(routes, {
+    githubToken: null,
+    githubUserToken: "user-pat-test",
+    githubApps: [{ appId: "1", installationId: "100", privateKey: PEM }],
+    allowedCreateOwners: ["acme", "alice"],
+  });
+  const otherRead = await scoped.call("get_repo_settings", { owner: "other-org", repo: "secret" });
+  assert.equal(otherRead.isError, true);
+  assert.match(otherRead.content[0].text, /404/);
+  assert.equal(userCalls(scoped.gh).length, 0);
+
+  const otherWrite = await scoped.call("create_or_update_issue", { owner: "other-org", repo: "secret", title: "hi" });
+  assert.equal(otherWrite.isError, true);
+  assert.match(otherWrite.content[0].text, /404/);
+  assert.equal(userCalls(scoped.gh).length, 0);
+
+  const empty = setup(routes, {
+    githubToken: null,
+    githubUserToken: "user-pat-test",
+    githubApps: [{ appId: "1", installationId: "100", privateKey: PEM }],
+    allowedCreateOwners: [],
+  });
+  const emptyRead = await empty.call("get_repo_settings", { owner: "acme", repo: "brand-new" });
+  assert.equal(emptyRead.isError, true);
+  assert.match(emptyRead.content[0].text, /404/);
+  assert.equal(userCalls(empty.gh).length, 0);
+
+  const emptyWrite = await empty.call("create_or_update_issue", { owner: "acme", repo: "brand-new", title: "hi" });
+  assert.equal(emptyWrite.isError, true);
+  assert.match(emptyWrite.content[0].text, /404/);
+  assert.equal(userCalls(empty.gh).length, 0);
+
+  const emptyCreate = await empty.call("create_repo", { owner: "acme", name: "nope" });
+  assert.equal(emptyCreate.isError, true);
+  assert.equal(userCalls(empty.gh).length, 0);
+
+  await assert.rejects(() => empty.client.userRequest("GET", "/repos/acme/brand-new"), /allowed user-token owners/);
+  assert.equal(userCalls(empty.gh).length, 0);
 });

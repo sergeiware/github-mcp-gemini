@@ -1,14 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { createApp } from "../src/app.mjs";
 import { fakeGitHub, config } from "./fake-github.mjs";
+
+const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const PEM = privateKey.export({ type: "pkcs8", format: "pem" });
 
 function setup(routes, extra = {}) {
   const gh = fakeGitHub({
     "GET /user": { body: { login: "alice" }, headers: { "x-oauth-scopes": "repo, workflow, read:org, manage_runners:org, write:packages, project, write:discussion, gist, notifications" } },
     ...routes,
   });
-  const { server, tools } = createApp({ config: config(extra), fetch: gh.fetch });
+  const { server, tools } = createApp({ config: config({ allowedCreateOwners: ["acme", "alice"], ...extra }), fetch: gh.fetch });
   const call = async (name, args) =>
     (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).result;
   return { call, gh, tools };
@@ -102,19 +106,77 @@ test("projects and discussions tools query and create via GraphQL", async () => 
   assert.match(listed.content[0].text, /#7\s+\[General\] Hello/);
 });
 
-test("gists and notifications tools list user items read-only", async () => {
+test("gists and notifications tools list user items read-only and drop other owners", async () => {
   const { call } = setup({
-    "GET /gists": { body: [{ id: "g1", public: false, description: "Notes", files: { "a.txt": {} }, html_url: "https://gist.github.com/alice/g1" }] },
-    "GET /notifications": { body: [{ reason: "mention", repository: { full_name: "acme/app" }, subject: { title: "Review PR" }, updated_at: "2026-12-27T10:00:00Z" }] },
+    "GET /gists": {
+      body: [
+        { id: "g1", public: false, owner: { login: "alice" }, description: "Notes", files: { "a.txt": {} }, html_url: "https://gist.github.com/alice/g1" },
+        { id: "g2", public: false, owner: { login: "other-user" }, description: "Secret", files: { "b.txt": {} }, html_url: "https://gist.github.com/other-user/g2" },
+      ],
+    },
+    "GET /notifications": {
+      body: [
+        { reason: "mention", repository: { full_name: "acme/app", owner: { login: "acme" } }, subject: { title: "Review PR" }, updated_at: "2026-12-27T10:00:00Z" },
+        { reason: "assign", repository: { full_name: "other-org/private", owner: { login: "other-org" } }, subject: { title: "Confidential" }, updated_at: "2026-12-27T10:00:00Z" },
+      ],
+    },
   });
 
   const gists = await call("list_gists", {});
   assert.equal(gists.isError, false, gists.content[0].text);
   assert.match(gists.content[0].text, /g1\s+\(secret\)\s+Notes/);
+  assert.doesNotMatch(gists.content[0].text, /g2|other-user|Secret/);
 
   const notifs = await call("list_notifications", {});
   assert.equal(notifs.isError, false, notifs.content[0].text);
   assert.match(notifs.content[0].text, /\[mention\] acme\/app: Review PR/);
+  assert.doesNotMatch(notifs.content[0].text, /other-org|Confidential/);
+});
+
+test("platform and user-wide tools never call user token for disallowed owners or empty allowlist", async () => {
+  const routes = {
+    "POST /app/installations/100/access_tokens": { status: 201, body: { token: "inst-token", expires_at: new Date(Date.now() + 3600_000).toISOString() } },
+    "GET /app/installations/100": { body: { id: 100, account: { login: "acme", type: "Organization" } } },
+    "GET /orgs/other-org": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token" ? { status: 404, body: { message: "Not Found" } } : { body: { login: "other-org" } },
+    "GET /orgs/other-org/packages": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token" ? { status: 404, body: { message: "Not Found" } } : { body: [{ name: "leak" }] },
+    "POST /graphql": (_u, init) =>
+      init.headers.authorization === "Bearer inst-token"
+        ? { status: 404, body: { message: "Not Found" } }
+        : { body: { data: { organization: { projectsV2: { nodes: [{ number: 1, title: "Leak", closed: false, url: "https://github.com/orgs/other-org/projects/1" }] } } } } },
+    "GET /gists": { body: [{ id: "g1", public: false, owner: { login: "alice" }, description: "Notes", files: {}, html_url: "https://gist.github.com/alice/g1" }] },
+    "GET /notifications": { body: [{ reason: "mention", repository: { full_name: "acme/app" }, subject: { title: "Hi" }, updated_at: "2026-12-27T10:00:00Z" }] },
+  };
+  const userCalls = (gh) => gh.calls.filter((c) => c.init?.headers?.authorization === "Bearer user-pat-test");
+
+  const scoped = setup(routes, {
+    githubToken: null,
+    githubUserToken: "user-pat-test",
+    githubApps: [{ appId: "1", installationId: "100", privateKey: PEM }],
+    allowedCreateOwners: ["acme", "alice"],
+  });
+  const otherOrg = await scoped.call("get_org", { org: "other-org" });
+  assert.equal(otherOrg.isError, true);
+  assert.match(otherOrg.content[0].text, /404/);
+  const otherPkgs = await scoped.call("list_packages", { org: "other-org", package_type: "npm" });
+  assert.equal(otherPkgs.isError, true);
+  assert.match(otherPkgs.content[0].text, /404/);
+  const otherProj = await scoped.call("list_projects", { owner: "other-org" });
+  assert.equal(otherProj.isError, true);
+  assert.equal(userCalls(scoped.gh).length, 0);
+
+  const empty = setup(routes, {
+    githubToken: null,
+    githubUserToken: "user-pat-test",
+    githubApps: [{ appId: "1", installationId: "100", privateKey: PEM }],
+    allowedCreateOwners: [],
+  });
+  assert.equal((await empty.call("list_notifications", {})).isError, true);
+  assert.equal((await empty.call("list_gists", {})).isError, true);
+  assert.equal((await empty.call("get_org", { org: "acme" })).isError, true);
+  assert.equal((await empty.call("list_projects", { owner: "acme" })).isError, true);
+  assert.equal(userCalls(empty.gh).length, 0);
 });
 
 test("write platform tools are removed in READ_ONLY mode", () => {

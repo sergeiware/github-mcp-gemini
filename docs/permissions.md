@@ -7,7 +7,7 @@ This document compares every scope of a non-destructive GitHub classic personal 
 1. **GitHub App stays minimal:** The GitHub App installation token keeps only `Contents (R/W)`, `Issues (R/W)`, `Pull requests (R/W)`, and `Metadata (R)` — it does **not** grant `Administration: write` (which at GitHub also covers repository deletion).
 2. **Scope-checked user token for creation and platform tools:** When `GITHUB_USER_TOKEN_COMMAND` (for example `gh auth token`), `GITHUB_USER_TOKEN_FILE`, or `GITHUB_USER_TOKEN` is configured alongside App auth, `github-mcp-gemini` reads the user token at call time and inspects GitHub's `x-oauth-scopes` header at server start and before the first user-token tool call. If `delete_repo` or `admin:org` is present, user-token tools are refused.
 3. **Hard transport-level refusals:** `assertSafeRequest()` in `src/github.mjs` unconditionally refuses `DELETE /repos/{owner}/{repo}`, `POST /repos/{owner}/{repo}/transfer`, and `PATCH /repos/{owner}/{repo}` with `archived: true`, `visibility: "public"`, or `private: false` before any HTTP call.
-4. **Private by default + owner allowlist:** `create_repo` creates private repositories unless `visibility: "public"` is explicitly passed, and enforces `ALLOWED_CREATE_OWNERS` when configured.
+4. **Private by default + fail-closed owner allowlist:** Every request that uses the user token (including 404 fallback from GitHub App auth, `create_repo`, and platform tools) enforces `ALLOWED_USER_TOKEN_OWNERS` (or `ALLOWED_CREATE_OWNERS`), failing closed when the list is empty. Requests for any other owner keep the GitHub App's 404 and never call the user token. User-wide tools (`list_notifications`, `list_gists`) drop any items belonging to owners outside the allowlist. `create_repo` creates private repositories unless `visibility: "public"` is explicitly passed.
 
 ## Classic token scope comparison
 
@@ -34,4 +34,4 @@ Keep the private GitHub App minimal (do **not** grant `Administration: write` to
 - **Pull requests**: Read and write
 - **Metadata**: Read-only
 
-For `create_repo` and the platform/user-scoped tools, configure `GITHUB_USER_TOKEN_COMMAND` (for example `gh auth token`) or `GITHUB_USER_TOKEN_FILE` (mode `600`) with a token that has **no** `delete_repo` or `admin:org` scope, and set `ALLOWED_CREATE_OWNERS` to restrict which accounts `create_repo` can target.
+For `create_repo` and the platform/user-scoped tools, configure `GITHUB_USER_TOKEN_COMMAND` (for example `gh auth token`) or `GITHUB_USER_TOKEN_FILE` (mode `600`) with a token that has **no** `delete_repo` or `admin:org` scope, and set `ALLOWED_USER_TOKEN_OWNERS` (or `ALLOWED_CREATE_OWNERS`) to the exact owner accounts the user token is permitted to access. When the allowlist is empty, all user-token requests fail closed.

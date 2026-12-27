@@ -71,6 +71,12 @@ export function readTools(ctx) {
         rows = all.slice((page - 1) * perPage, page * perPage);
       } else {
         rows = await gh.get("/user/repos", { query: { per_page: perPage, page, sort: "pushed", affiliation: "owner,collaborator,organization_member" }, signal });
+        if (ctx.allowedCreateOwners?.length) {
+          rows = rows.filter((r) => {
+            const owner = r?.owner?.login ?? String(r?.full_name ?? "").split("/")[0];
+            return gh.isAllowedUserTokenOwner(owner);
+          });
+        }
       }
       const shown = rows.filter((r) => !query || r.full_name.toLowerCase().includes(query));
       const lines = shown.map((r) => `${r.full_name}  ${r.private ? "private" : "public"}  default:${r.default_branch}  pushed ${day(r.pushed_at)}${r.archived ? "  archived" : ""}${r.description ? `  ${r.description.slice(0, 120)}` : ""}`);
