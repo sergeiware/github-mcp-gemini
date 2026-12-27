@@ -118,22 +118,21 @@ test("create_repo with GitHub App auth creates org repos with installation token
   assert.match(userOk.content[0].text, /Created alice\/user-repo \(private\)/);
 });
 
-test("server policy unconditionally refuses repo deletion, repo transfer, archival, and making private repos public", async () => {
-  const { tools, client, gh, call } = setup({ "GET /repos/alice/app": { body: { full_name: "alice/app", archived: false } } }, { adminTools: true });
+test("server policy unconditionally refuses repo deletion with settings link and repo transfer", async () => {
+  const { tools, client, gh } = setup({ "GET /repos/alice/app": { body: { full_name: "alice/app", archived: false } } }, { adminTools: true });
   const names = tools.map((t) => t.name);
   assert.ok(!names.some((n) => /delete_repo|transfer_repo/.test(n)));
 
-  await assert.rejects(() => client.request("DELETE", "/repos/alice/app"), /Repository deletion is disabled/);
+  await assert.rejects(
+    () => client.request("DELETE", "/repos/alice/app"),
+    /Repository deletion is disabled.*https:\/\/github\.com\/alice\/app\/settings/,
+  );
   await assert.rejects(() => client.request("POST", "/repos/alice/app/transfer", { body: { new_owner: "bob" } }), /Repository transfer is disabled/);
-  await assert.rejects(() => client.request("PATCH", "/repos/alice/app", { body: { archived: true } }), /Repository archival is disabled/);
-  await assert.rejects(() => client.request("PATCH", "/repos/alice/app", { body: { visibility: "public" } }), /Making a repository public is disabled/);
-  await assert.rejects(() => client.request("PATCH", "/repos/alice/app", { body: { private: false } }), /Making a repository public is disabled/);
-  await assert.rejects(() => client.userRequest("DELETE", "/repos/alice/app"), /Repository deletion is disabled/);
+  await assert.rejects(
+    () => client.userRequest("DELETE", "/repos/alice/app"),
+    /Repository deletion is disabled.*https:\/\/github\.com\/alice\/app\/settings/,
+  );
   assert.equal(gh.calls.length, 0);
-
-  const archiveRes = await call("update_repo_settings", { owner: "alice", repo: "app", archived: true, confirm: "alice/app" });
-  assert.equal(archiveRes.isError, true);
-  assert.match(archiveRes.content[0].text, /Archiving a repository is disabled/);
 });
 
 test("create_repo enforces ALLOWED_CREATE_OWNERS and refuses user tokens with delete_repo or admin:org scope", async () => {

@@ -68,14 +68,52 @@ test("a safe setting needs no confirm", async () => {
   assert.match(r.content[0].text, /has_wiki: false -> true/);
 });
 
-test("archive and making a repository public are refused by policy", async () => {
-  const { call, writes } = setup({ [`GET ${R}`]: { body: repo() } });
-  const arch = await call("update_repo_settings", { archived: true, description: "old", confirm: "alice/app" });
-  assert.equal(arch.isError, true);
-  assert.match(arch.content[0].text, /Archiving a repository is disabled/);
-  const pub = await call("update_repo_settings", { visibility: "public", confirm: "alice/app" });
-  assert.equal(pub.isError, true);
-  assert.match(pub.content[0].text, /Making a repository public is disabled/);
+test("update_repo_settings renames a repository in place with confirm and refuses without confirm", async () => {
+  const { call, gh, writes } = setup({
+    [`GET ${R}`]: { body: repo({ id: 42, name: "app" }) },
+    [`PATCH ${R}`]: { body: repo({ id: 42, name: "app-renamed", full_name: "alice/app-renamed", html_url: "https://github.com/alice/app-renamed" }) },
+  });
+  const refused = await call("update_repo_settings", { name: "app-renamed" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /name need confirm set to "alice\/app"/);
+  assert.equal(writes().length, 0);
+
+  const ok = await call("update_repo_settings", { name: "app-renamed", confirm: "alice/app" });
+  assert.equal(ok.isError, false, ok.content[0].text);
+  assert.match(ok.content[0].text, /Updated alice\/app-renamed:/);
+  assert.match(ok.content[0].text, /- name: "app" -> "app-renamed"/);
+  assert.deepEqual(JSON.parse(gh.calls.find((c) => c.key === `PATCH ${R}`).init.body), { name: "app-renamed" });
+});
+
+test("update_repo_settings allows archive, unarchive, and private-to-public with confirm, while blocking never-public repos by id and name", async () => {
+  const { call, gh } = setup({
+    [`GET ${R}`]: { body: repo({ id: 1001, name: "app", private: true, visibility: "private", archived: false }) },
+    [`PATCH ${R}`]: { body: repo({ id: 1001, name: "app", private: false, visibility: "public", archived: true }) },
+  });
+  const ok = await call("update_repo_settings", { visibility: "public", archived: true, confirm: "alice/app" });
+  assert.equal(ok.isError, false, ok.content[0].text);
+  assert.match(ok.content[0].text, /visibility: private -> public/);
+  assert.match(ok.content[0].text, /archived: false -> true/);
+  assert.equal(gh.calls.filter((c) => c.key === `PATCH ${R}`).length, 2);
+
+  const guarded = setup(
+    { [`GET ${R}`]: { body: repo({ id: 9999, name: "renamed-secret", full_name: "alice/renamed-secret", private: true, visibility: "private" }) } },
+    { adminTools: true, neverPublicRepos: ["secret-repo"], neverPublicRepoIds: ["9999"] },
+  );
+  const blockedById = await guarded.call("update_repo_settings", { visibility: "public", confirm: "alice/app" });
+  assert.equal(blockedById.isError, true);
+  assert.match(blockedById.content[0].text, /protected private repository/);
+  assert.equal(guarded.writes().length, 0);
+});
+
+test("policy enforces allowedOwners when configured", async () => {
+  const { call, writes } = setup(
+    { [`GET ${R}`]: { body: repo() } },
+    { adminTools: true, allowedOwners: ["bob"] },
+  );
+  const res = await call("get_repo_settings", {});
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /Owner "alice" is not allowed by server policy/);
   assert.equal(writes().length, 0);
 });
 

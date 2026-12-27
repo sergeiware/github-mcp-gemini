@@ -26,9 +26,9 @@ const DETACH_MAX_KB = 1024 * 1024;
 
 // Boolean settings that the PATCH accepts, with no risk to the code.
 const FLAGS = ["has_issues", "has_wiki", "has_projects", "has_discussions", "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge", "allow_auto_merge", "delete_branch_on_merge", "allow_forking"];
-// Settings that change who sees the repository or whether it takes pushes.
+// Settings that change repository identity, who sees it, or whether it takes pushes.
 // They need confirm = "owner/repo".
-const RISKY = ["visibility", "archived", "default_branch"];
+const RISKY = ["name", "visibility", "archived", "default_branch"];
 
 const flag = (v) => (v === undefined || v === null ? "?" : v ? "on" : "off");
 
@@ -43,7 +43,24 @@ export function detachCheck(info) {
 }
 
 export function adminTools(ctx) {
-  const { gh, target } = ctx;
+  const { gh, policy, target, neverPublicRepos = [], neverPublicRepoIds = [] } = ctx;
+  const protectedNames = new Set(neverPublicRepos.map((r) => String(r).trim().toLowerCase()).filter(Boolean));
+  const protectedIds = new Set(neverPublicRepoIds.map((id) => String(id).trim()).filter(Boolean));
+  const isNeverPublic = (owner, repo, info) => {
+    if (info?.id !== undefined && protectedIds.has(String(info.id))) return true;
+    if (info?.node_id && protectedIds.has(String(info.node_id))) return true;
+    const candidates = [
+      `${owner}/${repo}`.toLowerCase(),
+      repo.toLowerCase(),
+      info?.full_name ? String(info.full_name).toLowerCase() : "",
+      info?.name ? String(info.name).toLowerCase() : "",
+    ].filter(Boolean);
+    return candidates.some((c) => protectedNames.has(c));
+  };
+  const adminRequest = (method, path, { owner, body, signal }) =>
+    ctx.appAuth && gh.hasUserToken && gh.isAllowedUserTokenOwner(owner)
+      ? gh.userRequest(method, path, { owner, body, signal })
+      : gh.request(method, path, { body, signal });
   const tools = [];
 
   tools.push({
@@ -81,23 +98,24 @@ export function adminTools(ctx) {
 
   tools.push({
     name: "update_repo_settings",
-    title: "Update repository settings",
+    title: "Update or rename repository settings",
     description:
-      "Changes the settings of a repository: visibility, archive, default branch, description, homepage, features and merge options. " +
-      'Give only the settings to change. visibility, archived and default_branch also need confirm set to "owner/repo": ask the user first. ' +
-      `The result gives the old values, to undo. ${ACT}`,
+      "Updates repository settings or renames a repository in place: name (rename), visibility, archive, default branch, description, homepage, features and merge options. " +
+      'Give only the settings to change. name, visibility, archived and default_branch also need confirm set to "owner/repo": ask the user first. ' +
+      `Repository deletion and transfer are disabled; to delete a repository, direct the user to https://github.com/<owner>/<repo>/settings. The result gives the old values, to undo. ${ACT}`,
     inputSchema: {
       type: "object",
       properties: {
         owner: OWNER,
         repo: REPO,
+        name: { type: "string", description: "New repository name (rename in place). Needs confirm." },
         visibility: { type: "string", enum: ["public", "private"], description: "Who can see the repository. Needs confirm." },
         archived: { type: "boolean", description: "true: the repository becomes read-only. false: it takes pushes again. Needs confirm." },
         default_branch: { type: "string", description: "The new default branch. It must exist. Needs confirm." },
         description: { type: "string", description: "Short description. An empty string removes it." },
         homepage: { type: "string", description: "Homepage URL. An empty string removes it." },
         ...Object.fromEntries(FLAGS.map((k) => [k, { type: "boolean", description: `The setting ${k}.` }])),
-        confirm: { type: "string", description: 'The full name "owner/repo". Required for visibility, archived and default_branch.' },
+        confirm: { type: "string", description: 'The full name "owner/repo". Required for name, visibility, archived and default_branch.' },
       },
       required: ["owner", "repo"],
     },
@@ -107,15 +125,16 @@ export function adminTools(ctx) {
     async run(args, { signal }) {
       const { owner, repo, base } = target(args);
       const patch = {};
+      const newName = str(args, "name", { max: 100 });
+      if (newName !== undefined) {
+        policy.checkRepo(owner, newName);
+        patch.name = newName;
+      }
       if (args.visibility !== undefined) {
-        const vis = oneOf(args, "visibility", ["public", "private"]);
-        if (vis === "public") throw new ToolError("Making a repository public is disabled by server policy.");
-        patch.visibility = vis;
+        patch.visibility = oneOf(args, "visibility", ["public", "private"]);
       }
       if (args.archived !== undefined) {
-        const arch = bool(args, "archived");
-        if (arch === true) throw new ToolError("Archiving a repository is disabled by server policy.");
-        patch.archived = arch;
+        patch.archived = bool(args, "archived");
       }
       const branch = str(args, "default_branch", { max: 250 });
       if (branch !== undefined) patch.default_branch = branch;
@@ -133,6 +152,9 @@ export function adminTools(ctx) {
       }
 
       const old = await gh.get(base, { signal });
+      if (patch.visibility === "public" && isNeverPublic(owner, repo, old)) {
+        throw new ToolError(`Making ${full} public is refused by server policy (protected private repository).`);
+      }
       // GitHub can refuse an archived repository with other changes in the
       // same call, so unarchive first and archive last.
       const { archived, ...rest } = patch;
@@ -142,8 +164,12 @@ export function adminTools(ctx) {
       if (archived === true) steps.push({ archived: true });
 
       let now = old;
+      let activeBase = base;
       try {
-        for (const body of steps) now = (await gh.request("PATCH", base, { body, signal })).data;
+        for (const body of steps) {
+          now = (await adminRequest("PATCH", activeBase, { owner, body, signal })).data;
+          if (body.name && now?.name) activeBase = ctx.repoPath(owner, now.name);
+        }
       } catch (e) {
         if (e.status === 422 && patch.visibility === "private" && old.fork && !old.private) {
           const d = detachCheck(old);
@@ -158,7 +184,8 @@ export function adminTools(ctx) {
 
       const shown = (o, k) => (k === "visibility" ? o.visibility ?? (o.private ? "private" : "public") : JSON.stringify(o[k] ?? null));
       const lines = Object.keys(patch).map((k) => `- ${k}: ${shown(old, k)} -> ${shown(now, k)}`);
-      return [`Updated ${full}:`, ...lines, "To undo, call again with the old values.", now.html_url].filter(Boolean).join("\n");
+      const updatedName = now?.full_name || full;
+      return [`Updated ${updatedName}:`, ...lines, "To undo, call again with the old values.", now.html_url].filter(Boolean).join("\n");
     },
   });
 
@@ -181,7 +208,7 @@ export function adminTools(ctx) {
       const bad = names.find((t) => !/^[a-z0-9][a-z0-9-]{0,49}$/.test(t));
       if (bad) throw new ToolError(`"${bad}" is not a valid topic: use lower case letters, digits and "-", up to 50 characters, starting with a letter or digit`);
       const old = await gh.get(`${base}/topics`, { signal });
-      const now = (await gh.request("PUT", `${base}/topics`, { body: { names }, signal })).data;
+      const now = (await adminRequest("PUT", `${base}/topics`, { owner, body: { names }, signal })).data;
       return `Topics of ${owner}/${repo}: ${old.names?.join(", ") || "none"} -> ${now.names?.join(", ") || "none"}`;
     },
   });
