@@ -38,7 +38,15 @@ async function main([cmd, ...rest]) {
   const config = loadConfig();
 
   if (cmd === "serve") {
-    const { server, tools } = createApp({ config });
+    const { server, gh, tools } = createApp({ config });
+    if (gh.hasUserToken) {
+      try {
+        const checked = await gh.checkUserTokenScopes();
+        log(`user token scope check passed (${checked.scopes.length ? checked.scopes.join(", ") : "fine-grained"})`);
+      } catch (e) {
+        log(`user token scope check refused user-token tools: ${e.message}`);
+      }
+    }
     const oauth = oauthOf(config);
     const running = await serveHttp({ server, adminToken: config.adminToken, oauth, route: config.route, host: config.host, port: config.port, log });
     log(`github-mcp-gemini ${packageVersion()} listens on http://${config.host}:${running.port}${config.route} for ${config.publicUrl}`);

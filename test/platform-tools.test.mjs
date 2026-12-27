@@ -4,7 +4,10 @@ import { createApp } from "../src/app.mjs";
 import { fakeGitHub, config } from "./fake-github.mjs";
 
 function setup(routes, extra = {}) {
-  const gh = fakeGitHub(routes);
+  const gh = fakeGitHub({
+    "GET /user": { body: { login: "alice" }, headers: { "x-oauth-scopes": "repo, workflow, read:org, manage_runners:org, write:packages, project, write:discussion, gist, notifications" } },
+    ...routes,
+  });
   const { server, tools } = createApp({ config: config(extra), fetch: gh.fetch });
   const call = async (name, args) =>
     (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).result;
@@ -97,6 +100,21 @@ test("projects and discussions tools query and create via GraphQL", async () => 
   const listed = await call("list_discussions", { owner: "acme", repo: "app" });
   assert.equal(listed.isError, false, listed.content[0].text);
   assert.match(listed.content[0].text, /#7\s+\[General\] Hello/);
+});
+
+test("gists and notifications tools list user items read-only", async () => {
+  const { call } = setup({
+    "GET /gists": { body: [{ id: "g1", public: false, description: "Notes", files: { "a.txt": {} }, html_url: "https://gist.github.com/alice/g1" }] },
+    "GET /notifications": { body: [{ reason: "mention", repository: { full_name: "acme/app" }, subject: { title: "Review PR" }, updated_at: "2026-12-27T10:00:00Z" }] },
+  });
+
+  const gists = await call("list_gists", {});
+  assert.equal(gists.isError, false, gists.content[0].text);
+  assert.match(gists.content[0].text, /g1\s+\(secret\)\s+Notes/);
+
+  const notifs = await call("list_notifications", {});
+  assert.equal(notifs.isError, false, notifs.content[0].text);
+  assert.match(notifs.content[0].text, /\[mention\] acme\/app: Review PR/);
 });
 
 test("write platform tools are removed in READ_ONLY mode", () => {

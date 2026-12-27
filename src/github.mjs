@@ -14,8 +14,9 @@ const REQUEST_TIMEOUT_MS = 25_000;
 const REFRESH_MARGIN_MS = 5 * 60_000;
 const REPO_ROOT_PATH = /^\/repos\/[^/]+\/[^/]+\/?$/;
 const REPO_TRANSFER_PATH = /^\/repos\/[^/]+\/[^/]+\/transfer\/?$/;
+export const FORBIDDEN_USER_SCOPES = ["delete_repo", "admin:org"];
 
-export function assertSafeRequest(method, path) {
+export function assertSafeRequest(method, path, body = undefined) {
   const m = String(method ?? "GET").toUpperCase();
   const clean = String(path ?? "").split("?")[0];
   if (m === "DELETE" && REPO_ROOT_PATH.test(clean)) {
@@ -23,6 +24,14 @@ export function assertSafeRequest(method, path) {
   }
   if (m === "POST" && REPO_TRANSFER_PATH.test(clean)) {
     throw new GitHubError(403, "Repository transfer is disabled by server policy");
+  }
+  if (m === "PATCH" && REPO_ROOT_PATH.test(clean) && body && typeof body === "object") {
+    if (body.archived === true) {
+      throw new GitHubError(403, "Repository archival is disabled by server policy");
+    }
+    if (String(body.visibility ?? "").toLowerCase() === "public" || body.private === false) {
+      throw new GitHubError(403, "Making a repository public is disabled by server policy");
+    }
   }
 }
 
@@ -125,11 +134,19 @@ export function createGitHubAppAuth({ appId, installationId, privateKey, apiUrl 
 
 // `fetch` can be replaced, for tests. Accepts either a static `token` or a
 // list of `installations` (from createGitHubAppAuth), one for each account.
-export function createGitHub({ token, installations, userToken = null, apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
+export function createGitHub({ token, installations, userToken = null, userTokenProvider = null, apiUrl = "https://api.github.com", fetch = globalThis.fetch, userAgent = "github-mcp-gemini" }) {
   if (!installations && (typeof token !== "string" || token.trim() === "")) throw new Error("no GitHub token");
   const auths = installations ?? [{ id: "token", getToken: async () => token }];
-  const userAuth = userToken ? { id: "user-token", getToken: async () => userToken } : !installations ? auths[0] : null;
+  const userAuth = userTokenProvider
+    ? { id: "user-token-cmd", getToken: userTokenProvider }
+    : userToken
+      ? { id: "user-token", getToken: async () => userToken }
+      : !installations
+        ? auths[0]
+        : null;
   const base = apiUrl.replace(/\/+$/, "");
+  let scopeCheckPromise = null;
+  let checkedScopes = null;
 
   // The installations to use for an owner: its own first, then the others.
   async function authsFor(owner, signal) {
@@ -154,25 +171,63 @@ export function createGitHub({ token, installations, userToken = null, apiUrl = 
     throw missing;
   }
 
+  async function checkUserTokenScopes({ signal, force = false } = {}) {
+    if (!userAuth) {
+      throw new GitHubError(403, "This operation requires a user token (GITHUB_USER_TOKEN, GITHUB_USER_TOKEN_COMMAND, or GITHUB_TOKEN)");
+    }
+    if (!force && checkedScopes) {
+      if (checkedScopes.forbidden.length) {
+        throw new GitHubError(403, `User token carries forbidden scope(s): ${checkedScopes.forbidden.join(", ")}; refusing user-token tools`);
+      }
+      return checkedScopes;
+    }
+    if (!force && scopeCheckPromise) return scopeCheckPromise;
+    scopeCheckPromise = (async () => {
+      const res = await send(userAuth, "GET", "/user", { signal });
+      const raw = res.headers.get("x-oauth-scopes");
+      const scopes = raw === null ? [] : raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+      const forbidden = scopes.filter((s) => FORBIDDEN_USER_SCOPES.includes(s));
+      const result = { login: String(res.data?.login ?? "").toLowerCase() || null, scopes, forbidden };
+      checkedScopes = result;
+      if (forbidden.length) {
+        throw new GitHubError(403, `User token carries forbidden scope(s): ${forbidden.join(", ")}; refusing user-token tools`);
+      }
+      return result;
+    })();
+    try {
+      return await scopeCheckPromise;
+    } catch (e) {
+      if (!checkedScopes?.forbidden?.length) scopeCheckPromise = null;
+      throw e;
+    }
+  }
+
   // Returns { status, headers, data }. `data` is JSON, text, or a Buffer.
   // `installation` (from `installations`) skips the choice by owner.
   async function request(method, path, { installation, signal, ...opts } = {}) {
-    assertSafeRequest(method, path);
+    assertSafeRequest(method, path, opts.body);
     if (installation) return send(installation, method, path, { signal, ...opts });
     const owner = /^\/(?:repos|orgs)\/([^/]+)\//.exec(path)?.[1];
     return tryEach(owner ? await authsFor(owner, signal) : auths.slice(0, 1), (auth) => send(auth, method, path, { signal, ...opts }));
   }
 
   async function userRequest(method, path, { signal, ...opts } = {}) {
-    assertSafeRequest(method, path);
-    if (!userAuth) {
-      throw new GitHubError(403, "This operation requires a user token (GITHUB_USER_TOKEN or GITHUB_TOKEN)");
-    }
+    assertSafeRequest(method, path, opts.body);
+    await checkUserTokenScopes({ signal });
     return send(userAuth, method, path, { signal, ...opts });
   }
 
+  async function userGraphql(query, variables = {}, { signal } = {}) {
+    const r = await userRequest("POST", "/graphql", { body: { query, variables }, signal });
+    if (Array.isArray(r.data?.errors) && r.data.errors.length) {
+      const msg = r.data.errors.map((e) => e.message).filter(Boolean).join("; ") || "GraphQL error";
+      throw Object.assign(new GitHubError(422, msg), { notFound: r.data.errors.every((e) => e.type === "NOT_FOUND") });
+    }
+    return r.data?.data ?? null;
+  }
+
   async function send(auth, method, path, { query, body, accept = "application/vnd.github+json", as = "json", signal } = {}) {
-    assertSafeRequest(method, path);
+    assertSafeRequest(method, path, body);
     const activeToken = await auth.getToken({ signal });
     const url = new URL(base + path);
     for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
@@ -230,6 +285,8 @@ export function createGitHub({ token, installations, userToken = null, apiUrl = 
   return {
     request,
     userRequest,
+    userGraphql,
+    checkUserTokenScopes,
     hasUserToken: Boolean(userAuth),
     get,
     graphql,

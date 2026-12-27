@@ -21,7 +21,7 @@ Built on [marciob/github-mcp](https://github.com/marciob/github-mcp) (MIT) and h
 | Surgical multi-file patching | Not available (full-file rewrites) | Not available (`commit_files` full-file only) | **`patch_files`** (atomic search-and-replace, fail-closed) |
 | Verified signed commits | Unsigned REST commits | Unsigned REST git-data commits | **GraphQL `createCommitOnBranch`** (GitHub **Verified** badge) |
 | GitHub App auth (per-repo installation) | OAuth App / PAT | Fine-grained PAT only | **GitHub App (RS256 JWT + cached installation token)** or fine-grained PAT |
-| Tool schema size and Gemini compatibility | ~43 verbose tools; dynamic registration issues | 21 flat Gemini-safe tools | **34 flat Gemini-safe tools** (adds `patch_files`, `create_repo`, Actions/org/packages/projects/discussions) |
+| Tool schema size and Gemini compatibility | ~43 verbose tools; dynamic registration issues | 21 flat Gemini-safe tools | **36 flat Gemini-safe tools** (adds `patch_files`, `create_repo`, Actions/org/packages/projects/discussions/gists/notifications) |
 | Setup guide and Gemini Allow automation | Manual | Basic README | **`docs/setup.md`, `scripts/setup.sh`, `scripts/gemini-allow-tools.mjs`** |
 
 Summary of changes from `marciob/github-mcp`:
@@ -36,7 +36,7 @@ Summary of changes from `marciob/github-mcp`:
 
 See [docs/permissions.md](docs/permissions.md) for the full classic-token scope comparison and exact GitHub App permissions table.
 
-Read (21):
+Read (23):
 
 | Tool | What it does |
 |---|---|
@@ -61,6 +61,8 @@ Read (21):
 | `list_packages` | Lists organization packages by ecosystem (read-only). |
 | `list_projects` | Lists organization or user Projects (v2) via GraphQL (read-only). |
 | `list_discussions` | Lists repository Discussions via GraphQL. |
+| `list_gists` | Lists the authenticated user's gists (read-only). |
+| `list_notifications` | Lists the authenticated user's notifications (read-only). |
 
 Write (13, removed when `READ_ONLY=1`; repository deletion and transfer are unconditionally refused in code):
 
@@ -119,7 +121,9 @@ node scripts/gemini-allow-tools.mjs --connector GitHub --cdp-url http://127.0.0.
 | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | App auth | Private GitHub App credentials (recommended; key file must be mode `600`). |
 | `GITHUB_APP_2_ID`, `GITHUB_APP_2_INSTALLATION_ID`, `GITHUB_APP_2_PRIVATE_KEY_FILE` | No | A second private App, for repositories of another account. Continue with `GITHUB_APP_3_…`. A private App installs only on the account that owns it. |
 | `GITHUB_TOKEN_FILE` or `GITHUB_TOKEN` | PAT auth | Fine-grained GitHub PAT (file mode `600` recommended). |
-| `GITHUB_USER_TOKEN_FILE` or `GITHUB_USER_TOKEN` | No | Optional user token (no `delete_repo`) used alongside GitHub App auth for personal user repository creation (`POST /user/repos`). |
+| `GITHUB_USER_TOKEN_FILE` or `GITHUB_USER_TOKEN` | No | Optional user token (must not carry `delete_repo` or `admin:org`) used alongside GitHub App auth for `create_repo` and platform/user-scoped tools. |
+| `GITHUB_USER_TOKEN_COMMAND` | No | Command executed at call time to read a user token (e.g. `gh auth token`), never stored on disk or logged. |
+| `ALLOWED_CREATE_OWNERS` | No | Comma-separated allowlist of organization or user accounts that `create_repo` is permitted to target. |
 | `VERIFY_COMMITS` | No | `1` to commit via GraphQL `createCommitOnBranch` for GitHub-verified commits (default `1` for App auth, `0` for PAT). |
 | `PROTECTED_BRANCHES` | No | Comma-separated branch patterns protected from force-reset and delete (e.g. `main,release/*`). |
 | `READ_ONLY` | No | `1` to disable all write tools. |

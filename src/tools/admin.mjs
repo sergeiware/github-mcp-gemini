@@ -107,8 +107,16 @@ export function adminTools(ctx) {
     async run(args, { signal }) {
       const { owner, repo, base } = target(args);
       const patch = {};
-      if (args.visibility !== undefined) patch.visibility = oneOf(args, "visibility", ["public", "private"]);
-      if (args.archived !== undefined) patch.archived = bool(args, "archived");
+      if (args.visibility !== undefined) {
+        const vis = oneOf(args, "visibility", ["public", "private"]);
+        if (vis === "public") throw new ToolError("Making a repository public is disabled by server policy.");
+        patch.visibility = vis;
+      }
+      if (args.archived !== undefined) {
+        const arch = bool(args, "archived");
+        if (arch === true) throw new ToolError("Archiving a repository is disabled by server policy.");
+        patch.archived = arch;
+      }
       const branch = str(args, "default_branch", { max: 250 });
       if (branch !== undefined) patch.default_branch = branch;
       for (const k of ["description", "homepage"]) {

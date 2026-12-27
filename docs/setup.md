@@ -16,20 +16,12 @@ This guide walks through configuring `github-mcp-gemini`, exposing it over HTTPS
 
 1. Open GitHub Settings -> Developer settings -> GitHub Apps -> **New GitHub App**.
 2. Set a name and homepage URL (any URL you own), and uncheck **Active** under Webhook.
-3. Grant Repository permissions (see [docs/permissions.md](permissions.md) for the full scope mapping):
-   - **Administration**: Read and write (for `create_repo` on organizations; repo deletion and transfer are refused in server code)
-   - **Actions**: Read and write
+3. Grant minimal Repository permissions on the GitHub App (do **not** grant `Administration: write` to the App; see [docs/permissions.md](permissions.md) for the full scope model):
    - **Contents**: Read and write
-   - **Discussions**: Read and write
+   - **Pull requests**: Read and write
    - **Issues**: Read and write
    - **Metadata**: Read-only
-   - **Packages**: Read-only
-   - **Pull requests**: Read and write
-   - **Workflows**: Read and write
-   And Organization permissions:
-   - **Members**: Read-only
-   - **Projects**: Read-only
-   - **Self-hosted runners**: Read-only
+   To enable `create_repo` and platform/user-scoped tools without granting repository-deletion rights to the App, also configure `GITHUB_USER_TOKEN_COMMAND` (for example `gh auth token`) or `GITHUB_USER_TOKEN_FILE` (mode `600`) using a token without `delete_repo` or `admin:org`, and set `ALLOWED_CREATE_OWNERS`.
 4. Under **Where can this GitHub App be installed?**, choose **Only on this account**, then create the app.
 5. Note the **App ID** and generate a private key (`.pem` file).
 6. Click **Install App**, select **All repositories** so that new repositories appear without another step, and note the numeric **Installation ID** from the URL (`.../installations/<id>`).

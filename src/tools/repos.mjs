@@ -6,16 +6,23 @@ const CREATE = { readOnlyHint: false, destructiveHint: false, idempotentHint: fa
 const ACT = "To create the repository, always call this tool, and never say that it is created before the tool confirms it.";
 
 export function repoTools(ctx) {
-  const { gh, policy, appAuth } = ctx;
+  const { gh, policy, appAuth, allowedCreateOwners = [] } = ctx;
   let cachedUserLogin = null;
 
   async function authenticatedUserLogin(signal) {
     if (!gh.hasUserToken) return null;
     if (!cachedUserLogin) {
-      const res = await gh.userRequest("GET", "/user", { signal });
-      cachedUserLogin = String(res.data?.login ?? "").toLowerCase() || null;
+      const checked = await gh.checkUserTokenScopes({ signal });
+      cachedUserLogin = checked.login;
     }
     return cachedUserLogin;
+  }
+
+  function checkAllowedOwner(targetOwner) {
+    if (!allowedCreateOwners.length) return;
+    if (!targetOwner || !allowedCreateOwners.includes(targetOwner.toLowerCase())) {
+      throw new ToolError(`Owner "${targetOwner ?? ""}" is not in the server's allowed repository owners list.`);
+    }
   }
 
   async function findInstallationFor(owner, signal) {
@@ -99,28 +106,34 @@ export function repoTools(ctx) {
           isOrg = !userLogin || userLogin !== owner.toLowerCase();
         }
 
+        const resolvedTargetOwner = owner ?? (await authenticatedUserLogin(signal));
+        checkAllowedOwner(resolvedTargetOwner);
+
         if (!isOrg && !gh.hasUserToken) {
           throw new ToolError(
-            "Creating a personal user repository requires a user token (GITHUB_USER_TOKEN or GITHUB_TOKEN). " +
-              "GitHub App installation tokens can only create organization repositories (pass an organization name in \"owner\").",
+            "Creating a personal user repository requires a user token (GITHUB_USER_TOKEN, GITHUB_USER_TOKEN_COMMAND, or GITHUB_TOKEN). " +
+              'GitHub App installation tokens can only create organization repositories (pass an organization name in "owner").',
           );
         }
+
+        const useUser = gh.hasUserToken;
+        const post = (path, body) =>
+          useUser
+            ? gh.userRequest("POST", path, { body, signal })
+            : gh.request("POST", path, { body, installation: orgInstallation ?? undefined, signal });
 
         let created;
         try {
           if (templateOwner && templateRepo) {
-            const targetOwner = owner ?? (await authenticatedUserLogin(signal));
-            if (!targetOwner) throw new ToolError('Could not determine target owner for template generation; pass "owner".');
+            if (!resolvedTargetOwner) throw new ToolError('Could not determine target owner for template generation; pass "owner".');
             const body = {
-              owner: targetOwner,
+              owner: resolvedTargetOwner,
               name,
               private: isPrivate,
               ...(description !== undefined ? { description } : {}),
             };
             const path = `/repos/${seg(templateOwner)}/${seg(templateRepo)}/generate`;
-            created = isOrg
-              ? (await gh.request("POST", path, { body, installation: orgInstallation ?? undefined, signal })).data
-              : (await gh.userRequest("POST", path, { body, signal })).data;
+            created = (await post(path, body)).data;
           } else if (isOrg) {
             const body = {
               name,
@@ -128,7 +141,7 @@ export function repoTools(ctx) {
               ...(description !== undefined ? { description } : {}),
               ...(autoInit ? { auto_init: true } : {}),
             };
-            created = (await gh.request("POST", `/orgs/${seg(owner)}/repos`, { body, installation: orgInstallation ?? undefined, signal })).data;
+            created = (await post(`/orgs/${seg(owner)}/repos`, body)).data;
           } else {
             if (owner) {
               const userLogin = await authenticatedUserLogin(signal);
@@ -145,8 +158,8 @@ export function repoTools(ctx) {
             created = (await gh.userRequest("POST", "/user/repos", { body, signal })).data;
           }
         } catch (e) {
-          if (e.status === 403 && isOrg) {
-            throw new ToolError(`${e.message}. The GitHub App or token needs "Administration: Read and write" on organization ${owner}.`);
+          if (e.status === 403 && isOrg && !useUser) {
+            throw new ToolError(`${e.message}. Configure a non-destructive user token or grant organization repository creation permission.`);
           }
           throw e;
         }
