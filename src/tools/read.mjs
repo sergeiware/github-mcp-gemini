@@ -63,12 +63,27 @@ export function readTools(ctx) {
               if (r.repositories.length < 100) break;
             }
           } catch (e) {
-            if (gh.installations.length === 1) throw e;
+            if (gh.installations.length === 1 && !gh.hasUserToken) throw e;
             unread.push(`\nThe list is incomplete: installation ${installation.id} could not be read: ${e.message}`);
           }
         }
-        all.sort((a, b) => String(b.pushed_at ?? "").localeCompare(String(a.pushed_at ?? "")));
-        rows = all.slice((page - 1) * perPage, page * perPage);
+        if (gh.hasUserToken && gh.hasAllowedUserTokenOwners) {
+          try {
+            for (let p = 1; ; p++) {
+              const r = (await gh.userRequest("GET", "/user/repos", { query: { per_page: 100, page: p, sort: "pushed", affiliation: "owner,collaborator,organization_member" }, signal })).data;
+              for (const item of r) {
+                const owner = item?.owner?.login ?? String(item?.full_name ?? "").split("/")[0];
+                if (gh.isAllowedUserTokenOwner(owner)) all.push(item);
+              }
+              if (r.length < 100) break;
+            }
+          } catch {
+            // Installation list still succeeds even if optional user token cannot list.
+          }
+        }
+        const deduped = [...new Map(all.map((r) => [r.id ?? r.full_name, r])).values()];
+        deduped.sort((a, b) => String(b.pushed_at ?? "").localeCompare(String(a.pushed_at ?? "")));
+        rows = deduped.slice((page - 1) * perPage, page * perPage);
       } else {
         rows = await gh.get("/user/repos", { query: { per_page: perPage, page, sort: "pushed", affiliation: "owner,collaborator,organization_member" }, signal });
         if (ctx.allowedCreateOwners?.length) {

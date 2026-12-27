@@ -52,7 +52,7 @@ export function instructions({ readOnly, adminTools: admin }) {
       ? "This server is read-only."
       : "Read the files before you change them. Use patch_files for targeted edits or commit_files for full files (all files of one change in one commit). " +
         "Never say that a change is done before a tool confirms it, and give the user the link from the result." +
-        (admin ? " To change visibility, archive or the default branch, ask the user first, then call update_repo_settings with confirm." : ""))
+        (admin ? " To rename a repository or change visibility, archive or the default branch, ask the user first, then call update_repo_settings with confirm. Deletion is disabled: direct the user to https://github.com/<owner>/<repo>/settings." : ""))
   );
 }
 
@@ -71,7 +71,7 @@ export function createApp({ config, fetch = globalThis.fetch }) {
         userAgent,
       })
     : createGitHub({ token: config.githubToken, userTokenProvider, allowedUserTokenOwners, apiUrl: config.githubApiUrl, fetch, userAgent });
-  const policy = createPolicy({ protectedBranches: config.protectedBranches });
+  const policy = createPolicy({ protectedBranches: config.protectedBranches, allowedOwners: config.allowedOwners ?? [] });
   const ctx = toolContext({
     gh,
     policy,
@@ -80,6 +80,8 @@ export function createApp({ config, fetch = globalThis.fetch }) {
     protectDefaultBranch: Boolean(config.protectDefaultBranch),
     allowForcePush: config.allowForcePush !== false,
     allowedCreateOwners: allowedUserTokenOwners,
+    neverPublicRepos: config.neverPublicRepos ?? [],
+    neverPublicRepoIds: config.neverPublicRepoIds ?? [],
   });
   ctx.checkouts = createCheckouts({ dataDir: config.dataDir, cloneUrl: config.githubCloneUrl, tokenFor: gh.tokenFor });
   const all = [...readTools(ctx), ...gitTools(ctx), ...collabTools(ctx), ...repoTools(ctx), ...platformTools(ctx), ...adminTools(ctx)];

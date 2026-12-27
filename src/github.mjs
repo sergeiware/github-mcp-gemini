@@ -27,22 +27,19 @@ export function ownerFromPath(path) {
   }
 }
 
-export function assertSafeRequest(method, path, body = undefined) {
+export function assertSafeRequest(method, path) {
   const m = String(method ?? "GET").toUpperCase();
   const clean = String(path ?? "").split("?")[0];
-  if (m === "DELETE" && REPO_ROOT_PATH.test(clean)) {
-    throw new GitHubError(403, "Repository deletion is disabled by server policy");
+  const repoMatch = /^\/repos\/([^/]+)\/([^/]+)\/?$/.exec(clean);
+  if (m === "DELETE" && repoMatch) {
+    const [, rawOwner, rawRepo] = repoMatch;
+    throw new GitHubError(
+      403,
+      `Repository deletion is disabled by server policy; delete it on GitHub at https://github.com/${rawOwner}/${rawRepo}/settings`,
+    );
   }
   if (m === "POST" && REPO_TRANSFER_PATH.test(clean)) {
     throw new GitHubError(403, "Repository transfer is disabled by server policy");
-  }
-  if (m === "PATCH" && REPO_ROOT_PATH.test(clean) && body && typeof body === "object") {
-    if (body.archived === true) {
-      throw new GitHubError(403, "Repository archival is disabled by server policy");
-    }
-    if (String(body.visibility ?? "").toLowerCase() === "public" || body.private === false) {
-      throw new GitHubError(403, "Making a repository public is disabled by server policy");
-    }
   }
 }
 
@@ -305,14 +302,21 @@ export function createGitHub({ token, installations, userToken = null, userToken
   }
 
   async function graphql(query, variables = {}, { owner, signal } = {}) {
-    return tryEach(await authsFor(owner, signal), async (installation) => {
-      const r = await request("POST", "/graphql", { body: { query, variables }, installation, signal });
-      if (Array.isArray(r.data?.errors) && r.data.errors.length) {
-        const msg = r.data.errors.map((e) => e.message).filter(Boolean).join("; ") || "GraphQL error";
-        throw Object.assign(new GitHubError(422, msg), { notFound: r.data.errors.every((e) => e.type === "NOT_FOUND") });
+    try {
+      return await tryEach(await authsFor(owner, signal), async (installation) => {
+        const r = await request("POST", "/graphql", { body: { query, variables }, installation, signal });
+        if (Array.isArray(r.data?.errors) && r.data.errors.length) {
+          const msg = r.data.errors.map((e) => e.message).filter(Boolean).join("; ") || "GraphQL error";
+          throw Object.assign(new GitHubError(422, msg), { notFound: r.data.errors.every((e) => e.type === "NOT_FOUND") });
+        }
+        return r.data?.data ?? null;
+      });
+    } catch (e) {
+      if ((e.status === 404 || e.notFound) && owner && installations && userAuth && isAllowedUserTokenOwner(owner)) {
+        return userGraphql(query, variables, { owner, signal });
       }
-      return r.data?.data ?? null;
-    });
+      throw e;
+    }
   }
 
   const get = (path, opts) => request("GET", path, opts).then((r) => r.data);

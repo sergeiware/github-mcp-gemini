@@ -25,6 +25,7 @@ This guide walks through configuring `github-mcp-gemini`, exposing it over HTTPS
 4. Under **Where can this GitHub App be installed?**, choose **Only on this account**, then create the app.
 5. Note the **App ID** and generate a private key (`.pem` file).
 6. Click **Install App**, select **All repositories** so that new repositories appear without another step, and note the numeric **Installation ID** from the URL (`.../installations/<id>`).
+   - If a newly created repository returns `403 Resource not accessible by integration` or shows `Your rights: unknown`, the App installation is set to **Only select repositories**; switch it to **All repositories**.
 7. Save the private key with mode `600`:
 
 ```bash
