@@ -193,6 +193,7 @@ export function collabTools(ctx) {
     },
     annotations: { ...WRITE, destructiveHint: true },
     write: true,
+    merge: true,
     async run(args, { signal }) {
       const { base } = target(args);
       const n = int(args, "number");

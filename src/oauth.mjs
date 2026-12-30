@@ -27,7 +27,9 @@ const MAX_APPROVED = 20;
 const MAX_CLIENT_ID = 2048;
 const SLOW_AFTER = 10;
 const LOCK_WAIT_MS = 10_000;
-const SCOPE = "github";
+export const SCOPES = ["read", "write", "merge"];
+const DEFAULT_NEW_SCOPE = "read";
+const LEGACY_SCOPE = "merge";
 
 // Gemini OAuth redirect hosts only by default. Other clients can be added via
 // ALLOWED_REDIRECT_HOSTS when needed.
@@ -122,13 +124,13 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
-    scopes_supported: [SCOPE],
+    scopes_supported: [...SCOPES],
   };
   const resource = {
     resource: issuer,
     authorization_servers: [issuer],
     bearer_methods_supported: ["header"],
-    scopes_supported: [SCOPE],
+    scopes_supported: [...SCOPES],
     resource_name: title,
   };
   const resourceMetadataUrl = at("/.well-known/oauth-protected-resource");
@@ -142,14 +144,19 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     [`/.well-known/openid-configuration${route}`]: metadata,
   };
 
-  // Returns the client id of a valid access token, or null.
+  // Returns { client, scope } for a valid access token, or null.
+  // Approved clients stored before scopes existed keep "merge" so existing
+  // connections do not break; lower them by approving again.
   function validToken(header) {
     const m = /^Bearer\s+(\S+)$/i.exec(String(header ?? ""));
     if (!m) return null;
     load();
     const key = hash(m[1]);
     const row = has(store.access, key) ? store.access[key] : null;
-    return row && row.exp > now() && has(store.clients, row.client) ? row.client : null;
+    if (!row || row.exp <= now() || !has(store.clients, row.client)) return null;
+    const clientRow = store.clients[row.client];
+    const scope = SCOPES.includes(clientRow.scope) ? clientRow.scope : LEGACY_SCOPE;
+    return { client: row.client, scope };
   }
 
   function handles(pathname) {
@@ -256,19 +263,28 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
 
   function page(client, params, error = null) {
     const host = new URL(params.redirect_uri).host;
+    const selected = SCOPES.includes(params.access_level) ? params.access_level : DEFAULT_NEW_SCOPE;
     const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "scope", "resource"]
       .map((k) => `<input type="hidden" name="${k}" value="${escape(params[k] ?? "")}">`)
       .join("");
+    const levelOption = (value, label) =>
+      `<label style="display:block;margin:.35rem 0"><input type="radio" name="access_level" value="${value}"${selected === value ? " checked" : ""}> ${label}</label>`;
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escape(title)}: approve a connection</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#222;background:#fafafa}
 input[type=password]{width:100%;padding:.6rem;font-size:1rem;box-sizing:border-box}button{margin-top:1rem;padding:.6rem 1.2rem;font-size:1rem}
+fieldset{border:1px solid #ccc;padding:.6rem .9rem;margin:1rem 0}
 .err{color:#b00020}code{background:#eee;padding:0 .3rem}</style></head><body>
 <h1>Approve a connection</h1>
-<p><strong>${escape(client.name)}</strong> asks for access to GitHub through <code>${escape(title)}</code>. After the approval, it can do all that the GitHub token of this server can do: read code, and write code, branches, pull requests and issues.</p>
+<p><strong>${escape(client.name)}</strong> asks for access to GitHub through <code>${escape(title)}</code>.</p>
 <p>After the approval, the browser goes to <code>${escape(host)}</code>. Approve only if you started this connection there.</p>
 ${error ? `<p class="err">${escape(error)}</p>` : ""}
 <form method="post">${hidden}
+<fieldset><legend>Access level</legend>
+${levelOption("read", "<strong>read</strong> — read repositories, files, issues, and pull requests")}
+${levelOption("write", "<strong>write</strong> — read plus branches, commits, issues, and pull requests (no merging)")}
+${levelOption("merge", "<strong>merge</strong> — read, write, and merge pull requests")}
+</fieldset>
 <label for="s">Approval secret of this server</label>
 <input id="s" name="approval_secret" type="password" autocomplete="off" required autofocus>
 <button type="submit">Approve</button></form></body></html>`;
@@ -306,11 +322,16 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
       log(`refused an approval for ${params.client_id}: wrong secret`);
       return html(401, page(client, params, "That is not the approval secret. Try again."));
     }
+    const requestedLevel = params.access_level ?? DEFAULT_NEW_SCOPE;
+    if (!SCOPES.includes(requestedLevel)) {
+      return html(400, page(client, params, "Choose read, write, or merge."));
+    }
     const refused = locked(() => {
       const current = find();
       if (!current) return "<p>Unknown client. Register it first.</p>";
       if (!current.approved && full()) return "<p>This server holds the most clients that it takes. Remove one with: github-mcp-gemini revoke &lt;id&gt;</p>";
       current.approved = true;
+      current.scope = requestedLevel;
       store.clients[params.client_id] = current;
       save();
       return null;
@@ -350,7 +371,9 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
     store.access[hash(access)] = { client: clientId, exp: t + ACCESS_MS };
     store.refresh[hash(refresh)] = { client: clientId, exp: t + REFRESH_MS };
     save();
-    return { access_token: access, token_type: "Bearer", expires_in: ACCESS_MS / 1000, refresh_token: refresh, scope: SCOPE };
+    const clientRow = store.clients[clientId];
+    const scope = clientRow && SCOPES.includes(clientRow.scope) ? clientRow.scope : LEGACY_SCOPE;
+    return { access_token: access, token_type: "Bearer", expires_in: ACCESS_MS / 1000, refresh_token: refresh, scope };
   }
 
   function dropTokens(clientId) {
@@ -423,7 +446,14 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
 
   function clients() {
     load();
-    return Object.entries(store.clients).map(([id, c]) => ({ id, name: c.name, approved: c.approved, at: c.at, redirectHosts: [...new Set(c.redirectUris.map((u) => new URL(u).host))] }));
+    return Object.entries(store.clients).map(([id, c]) => ({
+      id,
+      name: c.name,
+      approved: c.approved,
+      scope: SCOPES.includes(c.scope) ? c.scope : LEGACY_SCOPE,
+      at: c.at,
+      redirectHosts: [...new Set(c.redirectUris.map((u) => new URL(u).host))],
+    }));
   }
 
   return { handles, handle, validToken, resourceMetadataUrl, revoke, clients, metadata };

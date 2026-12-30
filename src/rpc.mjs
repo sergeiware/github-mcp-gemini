@@ -30,6 +30,10 @@ const failed = (message, reason) => ({
 // An error that a tool returns to the model as text, not as a crash.
 export class ToolError extends Error {}
 
+const SCOPE_RANK = { read: 0, write: 1, merge: 2 };
+const requiredScope = (tool) => (tool.merge ? "merge" : tool.write ? "write" : "read");
+const scopeAllows = (tool, scope) => (SCOPE_RANK[scope] ?? -1) >= SCOPE_RANK[requiredScope(tool)];
+
 // `tools` is a list of { name, title, description, inputSchema, annotations, run(args, ctx) }.
 // `run` returns a string or a result object.
 export function createServer({ tools, instructions, serverInfo, timeoutMs = TOOL_TIMEOUT_MS }) {
@@ -57,7 +61,7 @@ export function createServer({ tools, instructions, serverInfo, timeoutMs = TOOL
     }
   }
 
-  async function handle(message) {
+  async function handle(message, { scope = "merge" } = {}) {
     const id = message?.id;
     const answers = id !== undefined && id !== null;
     const fail = (code, msg, data) => (answers ? { jsonrpc: "2.0", id, error: { code, message: msg, ...(data ? { data } : {}) } } : null);
@@ -93,10 +97,21 @@ export function createServer({ tools, instructions, serverInfo, timeoutMs = TOOL
     if (method === "server/discover") {
       return done({ supportedVersions: [MODERN, ...LEGACY], capabilities: { tools: {} }, instructions }, { ttlMs: 3_600_000, cacheScope: "private" });
     }
-    if (method === "tools/list") return done({ tools: listed }, { ttlMs: 300_000, cacheScope: "private" });
+    if (method === "tools/list") {
+      const visible = listed.filter((item) => scopeAllows(byName.get(item.name), scope));
+      return done({ tools: visible }, { ttlMs: 300_000, cacheScope: "private" });
+    }
     if (method === "tools/call") {
       const tool = typeof params.name === "string" ? byName.get(params.name) : undefined;
       if (!tool) return fail(-32602, `Unknown tool: ${String(params.name).slice(0, 80)}`);
+      if (!scopeAllows(tool, scope)) {
+        const result = failed(`This connection has "${String(scope)}" scope and cannot call ${tool.name} (requires "${requiredScope(tool)}").`, "scope");
+        const reason = result._reason;
+        delete result._reason;
+        const answer = done(result);
+        Object.defineProperty(answer, "reason", { value: reason, enumerable: false });
+        return answer;
+      }
       const args = params.arguments ?? {};
       if (typeof args !== "object" || Array.isArray(args)) return fail(-32602, "The arguments of a tool are an object");
       const result = await call(tool, args);

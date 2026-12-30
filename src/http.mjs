@@ -91,8 +91,8 @@ export function serveHttp({ server, adminToken = null, oauth = null, route, port
       }
       const header = String(req.headers.authorization ?? "");
       const fixed = expected ? crypto.timingSafeEqual(digest(header), expected) : false;
-      const client = fixed ? "admin" : oauth ? oauth.validToken(header) : null;
-      if (!client) {
+      const auth = fixed ? { client: "admin", scope: "merge" } : oauth ? oauth.validToken(header) : null;
+      if (!auth) {
         // A guess costs time, and it learns nothing.
         await pause(300);
         log(`refused a request with no valid token`);
@@ -100,6 +100,7 @@ export function serveHttp({ server, adminToken = null, oauth = null, route, port
         const challenge = oauth ? `Bearer resource_metadata="${oauth.resourceMetadataUrl}"` : "Bearer";
         return send(401, { error: "a valid token is required" }, { "www-authenticate": challenge });
       }
+      const { client, scope } = auth;
       if (req.method !== "POST") return send(405, null, { allow: "POST" });
       const body = await readBody(req, MAX_HTTP_BODY);
       if (body === null) return send(413, { error: "the body is too big" }, { connection: "close" });
@@ -115,7 +116,7 @@ export function serveHttp({ server, adminToken = null, oauth = null, route, port
       if (named !== undefined && named !== message?.method) {
         return send(400, { jsonrpc: "2.0", id: message?.id ?? null, error: { code: -32020, message: "The Mcp-Method header and the body do not agree" } });
       }
-      const answer = await server.handle(message);
+      const answer = await server.handle(message, { scope });
       // One line for each request, with no content, so the owner sees who
       // called, what, and how long it took.
       const tool = message?.method === "tools/call" ? ` ${String(message.params?.name ?? "?").slice(0, 60)}` : "";
