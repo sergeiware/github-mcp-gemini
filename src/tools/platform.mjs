@@ -175,6 +175,7 @@ export function platformTools(ctx) {
       },
       annotations: WRITE,
       write: true,
+      merge: true,
       async run(args, { signal }) {
         const { owner, repo, base } = target(args);
         const workflowId = str(args, "workflow_id", { required: true, max: 200 });
@@ -216,6 +217,7 @@ export function platformTools(ctx) {
       },
       annotations: WRITE,
       write: true,
+      merge: true,
       async run(args, { signal }) {
         const { owner, repo, base } = target(args);
         const runId = int(args, "run_id", { min: 1, max: Number.MAX_SAFE_INTEGER });

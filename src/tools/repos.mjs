@@ -60,6 +60,7 @@ export function repoTools(ctx) {
       },
       annotations: CREATE,
       write: true,
+      merge: true,
       async run(args, { signal }) {
         const name = str(args, "name", { required: true, max: 100 });
         const owner = str(args, "owner", { max: 100 });
