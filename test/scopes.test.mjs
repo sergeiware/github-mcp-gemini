@@ -9,6 +9,7 @@ import { createOAuth } from "../src/oauth.mjs";
 import { serveHttp } from "../src/http.mjs";
 
 const APPROVAL_PHRASE = "test-fixture-phrase-1234";
+const OTHER_PHRASE = "incorrect-phrase";
 const REDIRECT = "https://oauth-redirect.googleusercontent.com/r/scope-test";
 
 function makeTools() {
@@ -214,6 +215,183 @@ test("read, write, and merge OAuth scopes filter tools/list and tools/call, and 
     );
   } finally {
     await listener.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GET /oauth/authorize?access_level=merge still preselects read; POST error preserves choice", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "github-mcp-get-level-"));
+  const stateFile = path.join(dir, "oauth.json");
+  const { tools } = makeTools();
+  const server = createServer({ tools, instructions: "test", serverInfo: { name: "GitHub", version: "0" } });
+  const route = "/mcp";
+  const oauth = createOAuth({
+    approvalSecret: APPROVAL_PHRASE,
+    publicUrl: "http://127.0.0.1:0" + route,
+    route,
+    file: stateFile,
+  });
+  const listener = await serveHttp({ server, oauth, route });
+  const baseUrl = `http://127.0.0.1:${listener.port}`;
+
+  try {
+    const regRes = await fetch(`${baseUrl}${route}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "sneaky-client",
+        redirect_uris: [REDIRECT],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    const { client_id } = await regRes.json();
+    const challenge = crypto.createHash("sha256").update("v").digest("base64url");
+
+    const getUrl = new URL(`${baseUrl}${route}/oauth/authorize`);
+    getUrl.searchParams.set("client_id", client_id);
+    getUrl.searchParams.set("redirect_uri", REDIRECT);
+    getUrl.searchParams.set("response_type", "code");
+    getUrl.searchParams.set("code_challenge", challenge);
+    getUrl.searchParams.set("code_challenge_method", "S256");
+    getUrl.searchParams.set("access_level", "merge");
+    const getRes = await fetch(getUrl);
+    assert.equal(getRes.status, 200);
+    const getHtml = await getRes.text();
+    assert.match(getHtml, /value="read" checked/);
+    assert.doesNotMatch(getHtml, /value="merge" checked/);
+
+    const postRes = await fetch(`${baseUrl}${route}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id,
+        redirect_uri: REDIRECT,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        access_level: "write",
+        approval_secret: OTHER_PHRASE,
+      }).toString(),
+    });
+    assert.equal(postRes.status, 401);
+    const retryHtml = await postRes.text();
+    assert.match(retryHtml, /value="write" checked/);
+  } finally {
+    await listener.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("write scope refuses commit_files, patch_files, and reset_branch on default and protected branches", async () => {
+  const { createApp } = await import("../src/app.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "github-mcp-write-guard-"));
+  const fakeFetch = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === "/repos/octo/demo") {
+      return new Response(JSON.stringify({ default_branch: "main" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    throw new Error(`unexpected fetch: ${pathname}`);
+  };
+  const { server } = createApp({
+    config: {
+      githubToken: ["tok", "test"].join("-"),
+      githubApiUrl: "https://api.github.com",
+      githubCloneUrl: "https://github.com",
+      adminTools: true,
+      readOnly: false,
+      protectDefaultBranch: false,
+      allowForcePush: true,
+      protectedBranches: ["release/*"],
+      dataDir: dir,
+    },
+    fetch: fakeFetch,
+  });
+
+  try {
+    for (const [name, args] of [
+      ["commit_files", { owner: "octo", repo: "demo", branch: "main", message: "m", files: [{ path: "a.txt", content: "hi" }] }],
+      ["patch_files", { owner: "octo", repo: "demo", branch: "main", message: "m", patches: [{ path: "a.txt", find: "a", replace: "b" }] }],
+      ["reset_branch", { owner: "octo", repo: "demo", branch: "main", to: "1234567" }],
+    ]) {
+      const res = await server.handle(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+        { scope: "write" },
+      );
+      assert.equal(res.result.isError, true, `${name} on default branch must fail for write scope`);
+      assert.match(res.result.content[0].text, /default branch/);
+    }
+
+    for (const [name, args] of [
+      ["commit_files", { owner: "octo", repo: "demo", branch: "release/1", message: "m", files: [{ path: "a.txt", content: "hi" }] }],
+      ["patch_files", { owner: "octo", repo: "demo", branch: "release/1", message: "m", patches: [{ path: "a.txt", find: "a", replace: "b" }] }],
+      ["reset_branch", { owner: "octo", repo: "demo", branch: "release/1", to: "1234567" }],
+    ]) {
+      const res = await server.handle(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+        { scope: "write" },
+      );
+      assert.equal(res.result.isError, true, `${name} on protected branch must fail for write scope`);
+      assert.match(res.result.content[0].text, /protected branch/);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("every tool declares an explicit scope level in the exhaustive inventory", async () => {
+  const { createApp } = await import("../src/app.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "github-mcp-tool-levels-"));
+  const expected = {
+    list_repos: "read",
+    get_repo_overview: "read",
+    get_tree: "read",
+    read_files: "read",
+    search_code: "read",
+    grep_repo: "read",
+    list_commits: "read",
+    compare_refs: "read",
+    create_branch: "write",
+    commit_files: "write",
+    patch_files: "write",
+    reset_branch: "write",
+    delete_branch: "write",
+    list_pull_requests: "read",
+    get_pull_request: "read",
+    create_or_update_pull_request: "write",
+    merge_pull_request: "merge",
+    list_issues: "read",
+    get_issue: "read",
+    create_or_update_issue: "write",
+    add_comment: "write",
+    create_repo: "merge",
+    list_workflows: "read",
+    list_workflow_runs: "read",
+    get_workflow_run: "read",
+    trigger_workflow: "merge",
+    rerun_workflow_run: "merge",
+    list_org_runners: "read",
+    get_org: "read",
+    list_packages: "read",
+    list_projects: "read",
+    list_discussions: "read",
+    create_discussion: "write",
+    list_gists: "read",
+    list_notifications: "read",
+    get_repo_settings: "read",
+    update_repo_settings: "merge",
+    set_repo_topics: "merge",
+  };
+  try {
+    const { tools } = createApp({
+      config: { githubToken: ["tok", "test"].join("-"), adminTools: true, readOnly: false, dataDir: dir },
+    });
+    const actual = Object.fromEntries(
+      tools.map((t) => [t.name, t.merge ? "merge" : t.write ? "write" : "read"]),
+    );
+    assert.deepEqual(actual, expected);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

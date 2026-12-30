@@ -40,7 +40,7 @@ export function createServer({ tools, instructions, serverInfo, timeoutMs = TOOL
   const byName = new Map(tools.map((t) => [t.name, t]));
   const listed = tools.map(({ name, title, description, inputSchema, annotations }) => ({ name, title, description, inputSchema, annotations }));
 
-  async function call(tool, args) {
+  async function call(tool, args, scope) {
     let timer;
     const controller = new AbortController();
     const timeout = new Promise((_, reject) => {
@@ -50,7 +50,7 @@ export function createServer({ tools, instructions, serverInfo, timeoutMs = TOOL
       }, timeoutMs);
     });
     try {
-      const out = await Promise.race([tool.run(args, { signal: controller.signal }), timeout]);
+      const out = await Promise.race([tool.run(args, { signal: controller.signal, scope }), timeout]);
       return typeof out === "string" ? text(out) : out;
     } catch (e) {
       if (e instanceof ToolError) return failed(e.message, e.message.slice(0, 120));
@@ -114,7 +114,7 @@ export function createServer({ tools, instructions, serverInfo, timeoutMs = TOOL
       }
       const args = params.arguments ?? {};
       if (typeof args !== "object" || Array.isArray(args)) return fail(-32602, "The arguments of a tool are an object");
-      const result = await call(tool, args);
+      const result = await call(tool, args, scope);
       const reason = result._reason;
       delete result._reason;
       const answer = done(result);

@@ -122,6 +122,7 @@ export function adminTools(ctx) {
     annotations: ADMIN,
     write: true,
     admin: true,
+    merge: true,
     async run(args, { signal }) {
       const { owner, repo, base } = target(args);
       const patch = {};
@@ -201,6 +202,7 @@ export function adminTools(ctx) {
     annotations: ADMIN,
     write: true,
     admin: true,
+    merge: true,
     async run(args, { signal }) {
       const { owner, repo, base } = target(args);
       if (!Array.isArray(args.topics) && typeof args.topics !== "string") throw new ToolError('"topics" is a list of strings');

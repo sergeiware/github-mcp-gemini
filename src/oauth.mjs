@@ -261,9 +261,9 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     });
   }
 
-  function page(client, params, error = null) {
+  function page(client, params, error = null, selectedLevel = DEFAULT_NEW_SCOPE) {
     const host = new URL(params.redirect_uri).host;
-    const selected = SCOPES.includes(params.access_level) ? params.access_level : DEFAULT_NEW_SCOPE;
+    const selected = SCOPES.includes(selectedLevel) ? selectedLevel : DEFAULT_NEW_SCOPE;
     const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "scope", "resource"]
       .map((k) => `<input type="hidden" name="${k}" value="${escape(params[k] ?? "")}">`)
       .join("");
@@ -282,8 +282,8 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
 <form method="post">${hidden}
 <fieldset><legend>Access level</legend>
 ${levelOption("read", "<strong>read</strong> — read repositories, files, issues, and pull requests")}
-${levelOption("write", "<strong>write</strong> — read plus branches, commits, issues, and pull requests (no merging)")}
-${levelOption("merge", "<strong>merge</strong> — read, write, and merge pull requests")}
+${levelOption("write", "<strong>write</strong> — read plus commits, patches, branches, issues, and pull requests on non-default, non-protected branches (no merging, no default-branch writes, no repo creation/settings/workflows)")}
+${levelOption("merge", "<strong>merge</strong> — full access: read, write, merge pull requests, default-branch writes (per server policy), create repositories, change settings/topics, and run workflows")}
 </fieldset>
 <label for="s">Approval secret of this server</label>
 <input id="s" name="approval_secret" type="password" autocomplete="off" required autofocus>
@@ -320,11 +320,11 @@ ${levelOption("merge", "<strong>merge</strong> — read, write, and merge pull r
       tries.push(t);
       await pause(tries.length > SLOW_AFTER ? 3000 : 500);
       log(`refused an approval for ${params.client_id}: wrong secret`);
-      return html(401, page(client, params, "That is not the approval secret. Try again."));
+      return html(401, page(client, params, "That is not the approval secret. Try again.", params.access_level));
     }
     const requestedLevel = params.access_level ?? DEFAULT_NEW_SCOPE;
     if (!SCOPES.includes(requestedLevel)) {
-      return html(400, page(client, params, "Choose read, write, or merge."));
+      return html(400, page(client, params, "Choose read, write, or merge.", DEFAULT_NEW_SCOPE));
     }
     const refused = locked(() => {
       const current = find();
