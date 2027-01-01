@@ -45,7 +45,7 @@ let tokens;
 test("no token gives 401 with the discovery address, and the admin token works", async () => {
   const res = await callMcp(null);
   assert.equal(res.status, 401);
-  assert.equal(res.headers.get("www-authenticate"), `Bearer resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource"`);
+  assert.equal(res.headers.get("www-authenticate"), `Bearer resource_metadata="https://example.test/.well-known/oauth-protected-resource${ROUTE}"`);
   assert.equal((await callMcp(ADMIN)).status, 200);
   assert.equal((await callMcp("made-up")).status, 401);
 });
