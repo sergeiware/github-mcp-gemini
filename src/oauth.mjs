@@ -11,7 +11,7 @@
 // nothing else.
 //
 // Adapted from openmsg (src/oauth.mjs), with these changes: a list of allowed
-// redirect hosts, short access tokens, detection of a reused refresh token,
+// redirect hosts, short access tokens, public-client refresh reuse detection,
 // no stored state for a client before the owner approves it, and stores with
 // no prototype.
 import fs from "node:fs";
@@ -367,9 +367,9 @@ ${levelOption("merge", "<strong>merge</strong> — full access: read, write, mer
     return { id, client };
   }
 
-  function issue(clientId) {
+  function issue(clientId, existingRefresh = null) {
     const access = random(32);
-    const refresh = random(32);
+    const refresh = existingRefresh ?? random(32);
     const t = now();
     store.access[hash(access)] = { client: clientId, exp: t + ACCESS_MS };
     store.refresh[hash(refresh)] = { client: clientId, exp: t + REFRESH_MS };
@@ -414,17 +414,24 @@ ${levelOption("merge", "<strong>merge</strong> — full access: read, write, mer
       return { code: 200, reply: issue(who.id) };
     }
     if (params.grant_type === "refresh_token") {
-      const key = hash(params.refresh_token ?? "");
-      // A refresh token that was used before means that two parties hold it.
-      // All tokens of that client stop, and the owner approves it again.
+      if (typeof params.refresh_token !== "string") return invalid;
+      const key = hash(params.refresh_token);
+      // A used token never yields tokens. From a public client it also revokes
+      // that client. A confidential client, which has just proved its secret,
+      // keeps its live tokens: one rotated before the upgrade may be a retry.
       if (has(store.used, key) && store.used[key].client === who.id) {
-        dropTokens(who.id);
-        save();
-        log(`a used refresh token came back for ${who.id}: revoked all its tokens`);
+        if (!who.client.secret) {
+          dropTokens(who.id);
+          save();
+          log(`a used refresh token came back for ${who.id}: revoked all its tokens`);
+        }
         return invalid;
       }
       const row = has(store.refresh, key) ? store.refresh[key] : null;
       if (!row || row.exp < now() || row.client !== who.id) return invalid;
+      // A confidential client proves its identity on every token request.
+      // Keep its refresh token so a lost response can safely be retried.
+      if (who.client.secret) return { code: 200, reply: issue(who.id, params.refresh_token) };
       delete store.refresh[key];
       store.used[key] = { client: who.id, exp: row.exp };
       return { code: 200, reply: issue(who.id) };

@@ -158,7 +158,7 @@ export function readTools(ctx) {
     },
     annotations: READ,
     async run(args, { signal }) {
-      const { base } = await target(args);
+      const { base, owner, repo } = await target(args);
       const ref = str(args, "ref", { max: 250 });
       const dir = (str(args, "path", { max: 1000 }) ?? "").replace(/^\/+|\/+$/g, "");
       const recursive = bool(args, "recursive");
@@ -166,6 +166,7 @@ export function readTools(ctx) {
       const prefix = dir ? `${dir}/` : "";
       let tree;
       let entries;
+      let localTree = false;
       if (!recursive) {
         let sha = at.tree;
         for (const part of dir ? dir.split("/") : []) {
@@ -178,7 +179,14 @@ export function readTools(ctx) {
         tree = await gh.get(`${base}/git/trees/${seg(sha)}`, { signal });
         entries = tree.tree.map((entry) => ({ ...entry, path: prefix + entry.path }));
       } else {
-        tree = await gh.get(`${base}/git/trees/${seg(at.tree)}`, { query: { recursive: 1 }, signal });
+        const info = await gh.get(base, { signal });
+        if (info.size > GREP_LARGE_REPO_KB) {
+          const local = await checkouts.listTree({ owner, repo, ref: at.sha, prefix: dir, max: MAX_TREE_ENTRIES, signal });
+          tree = { tree: local.entries, truncated: local.truncated };
+          localTree = true;
+        } else {
+          tree = await gh.get(`${base}/git/trees/${seg(at.tree)}`, { query: { recursive: 1 }, signal });
+        }
         entries = tree.tree.filter((e) => e.path.startsWith(prefix) && e.path !== dir);
         if (dir && entries.length === 0) {
           const self = tree.tree.find((e) => e.path === dir);
@@ -190,7 +198,7 @@ export function readTools(ctx) {
       const head = `${entries.length} entries under ${dir || "the root"} at ${at.ref} (${at.sha.slice(0, 7)}):`;
       const notes = [];
       if (entries.length > MAX_TREE_ENTRIES) notes.push(`Only the first ${MAX_TREE_ENTRIES} are shown. Ask for a deeper path.`);
-      if (tree.truncated) notes.push("GitHub cut the list because the repository is very large. Ask for a deeper path, with recursive false.");
+      if (tree.truncated) notes.push(localTree ? `Only the first ${MAX_TREE_ENTRIES} are shown. Ask for a deeper path.` : "GitHub cut the list because the repository is very large. Ask for a deeper path, with recursive false.");
       return [head, ...lines, ...notes].join("\n");
     },
   });
@@ -235,11 +243,20 @@ export function readTools(ctx) {
           if (isBinary(buf)) return { p, text: `${p}: binary file, ${buf.length} bytes. Not shown.` };
           return { p, body: buf.toString("utf8") };
         } catch (e) {
+          if (signal?.aborted) throw e;
           if (e.name === "GitHubError") return { p, text: `${p}: ${e.message}` };
+          if (e instanceof TypeError) return { p, text: `${p}: transport error while reading this file` };
           throw e;
         }
       };
-      const results = await Promise.all(paths.map(one));
+      const results = new Array(paths.length);
+      let cursor = 0;
+      await Promise.all(Array.from({ length: Math.min(paths.length, 5) }, async () => {
+        while (cursor < paths.length) {
+          const index = cursor++;
+          results[index] = await one(paths[index]);
+        }
+      }));
 
       let budget = MAX_TOTAL_CHARS;
       const out = [];
