@@ -11,7 +11,7 @@
 // nothing else.
 //
 // Adapted from openmsg (src/oauth.mjs), with these changes: a list of allowed
-// redirect hosts, short access tokens, detection of a reused refresh token,
+// redirect hosts, short access tokens, public-client refresh reuse detection,
 // no stored state for a client before the owner approves it, and stores with
 // no prototype.
 import fs from "node:fs";
@@ -411,10 +411,17 @@ ${levelOption("merge", "<strong>merge</strong> — full access: read, write, mer
       return { code: 200, reply: issue(who.id) };
     }
     if (params.grant_type === "refresh_token") {
-      const key = hash(params.refresh_token ?? "");
-      // A refresh token that was used before means that two parties hold it.
-      // All tokens of that client stop, and the owner approves it again.
+      if (typeof params.refresh_token !== "string") return invalid;
+      const key = hash(params.refresh_token);
+      // Public-client reuse revokes that client's tokens. A confidential
+      // client can recover a still-valid token used before this upgrade,
+      // because it has also proved its client secret on this request.
       if (has(store.used, key) && store.used[key].client === who.id) {
+        if (!Number.isFinite(store.used[key].exp) || store.used[key].exp <= now()) return invalid;
+        if (who.client.secret) {
+          delete store.used[key];
+          return { code: 200, reply: issue(who.id, params.refresh_token) };
+        }
         dropTokens(who.id);
         save();
         log(`a used refresh token came back for ${who.id}: revoked all its tokens`);

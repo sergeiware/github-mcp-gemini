@@ -197,6 +197,46 @@ test("confidential client can refresh again after its response is lost", async (
   assert.equal((await s.call(next.access_token)).status, 200);
 });
 
+test("a confidential client can recover an unexpired pre-upgrade used refresh token", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const state = JSON.parse(fs.readFileSync(s.file, "utf8"));
+  const key = crypto.createHash("sha256").update(initial.refresh_token).digest("hex");
+  state.used[key] = state.refresh[key];
+  delete state.refresh[key];
+  fs.writeFileSync(s.file, JSON.stringify(state));
+  assert.equal((await s.refresh({ ...client, client_secret: "bad" }, initial.refresh_token)).status, 401);
+  const recovered = await s.refresh(client, initial.refresh_token);
+  assert.equal(recovered.status, 200);
+  assert.equal((await recovered.json()).refresh_token, initial.refresh_token);
+  assert.equal((await s.call(initial.access_token)).status, 200);
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 200);
+});
+
+test("a confidential client cannot recover an expired used refresh token", async (t) => {
+  let clock = Date.now();
+  const s = await isolated(t, { now: () => clock });
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const state = JSON.parse(fs.readFileSync(s.file, "utf8"));
+  const key = crypto.createHash("sha256").update(initial.refresh_token).digest("hex");
+  state.used[key] = { ...state.refresh[key], exp: clock - 1 };
+  delete state.refresh[key];
+  fs.writeFileSync(s.file, JSON.stringify(state));
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 400);
+  assert.equal((await s.call(initial.access_token)).status, 200);
+});
+
+test("a refresh token in a JSON request must be a string", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const response = await s.json("/oauth/token", JSON.stringify({ grant_type: "refresh_token", refresh_token: [initial.refresh_token], client_id: client.client_id, client_secret: client.client_secret }));
+  assert.equal(response.status, 400);
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 200);
+});
+
 test("public client still rotates and rejects a reused refresh token", async (t) => {
   const s = await isolated(t);
   const client = await (await s.register({ token_endpoint_auth_method: "none" })).json();
