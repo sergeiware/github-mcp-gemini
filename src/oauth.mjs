@@ -364,9 +364,9 @@ ${levelOption("merge", "<strong>merge</strong> — full access: read, write, mer
     return { id, client };
   }
 
-  function issue(clientId) {
+  function issue(clientId, existingRefresh = null) {
     const access = random(32);
-    const refresh = random(32);
+    const refresh = existingRefresh ?? random(32);
     const t = now();
     store.access[hash(access)] = { client: clientId, exp: t + ACCESS_MS };
     store.refresh[hash(refresh)] = { client: clientId, exp: t + REFRESH_MS };
@@ -422,6 +422,9 @@ ${levelOption("merge", "<strong>merge</strong> — full access: read, write, mer
       }
       const row = has(store.refresh, key) ? store.refresh[key] : null;
       if (!row || row.exp < now() || row.client !== who.id) return invalid;
+      // A confidential client proves its identity on every token request.
+      // Keep its refresh token so a lost response can safely be retried.
+      if (who.client.secret) return { code: 200, reply: issue(who.id, params.refresh_token) };
       delete store.refresh[key];
       store.used[key] = { client: who.id, exp: row.exp };
       return { code: 200, reply: issue(who.id) };
