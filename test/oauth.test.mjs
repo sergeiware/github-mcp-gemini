@@ -100,15 +100,15 @@ test("approval: a wrong secret fails, the right one gives a code, the code works
   assert.equal((await callMcp(tokens.access_token)).status, 200);
 });
 
-test("a reused refresh token revokes all tokens of the client", async () => {
+test("a confidential client can reuse its refresh token", async () => {
   const refresh = (rt) => post("/oauth/token", form({ grant_type: "refresh_token", refresh_token: rt, client_id: client.client_id, client_secret: client.client_secret }));
   const first = await refresh(tokens.refresh_token);
   assert.equal(first.status, 200);
   const next = await first.json();
   assert.equal((await callMcp(next.access_token)).status, 200);
-  assert.equal((await refresh(tokens.refresh_token)).status, 400);
-  assert.equal((await callMcp(next.access_token)).status, 401);
-  assert.equal((await refresh(next.refresh_token)).status, 400);
+  assert.equal((await refresh(tokens.refresh_token)).status, 200);
+  assert.equal((await callMcp(next.access_token)).status, 200);
+  assert.equal((await refresh(next.refresh_token)).status, 200);
 });
 
 test("the file holds no token that works, and a revoke from the command line reaches the running server", async () => {
@@ -184,6 +184,80 @@ async function isolated(t, { file, now, redirectHosts } = {}) {
   };
 }
 
+test("confidential client can refresh again after its response is lost", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const first = await s.refresh(client, initial.refresh_token);
+  assert.equal(first.status, 200);
+  const next = await first.json();
+  const retry = await s.refresh(client, initial.refresh_token);
+  assert.equal(retry.status, 200);
+  assert.ok((await retry.json()).refresh_token === initial.refresh_token);
+  assert.equal((await s.call(next.access_token)).status, 200);
+});
+
+test("a used refresh token from before the upgrade is refused without revoking a confidential client", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const old = await (await s.trade(client, await s.approve(client))).json();
+  const current = await (await s.trade(client, await s.approve(client))).json();
+  const state = JSON.parse(fs.readFileSync(s.file, "utf8"));
+  const key = crypto.createHash("sha256").update(old.refresh_token).digest("hex");
+  state.used[key] = state.refresh[key];
+  delete state.refresh[key];
+  fs.writeFileSync(s.file, JSON.stringify(state));
+  assert.equal((await s.refresh(client, old.refresh_token)).status, 400);
+  assert.equal((await s.call(current.access_token)).status, 200);
+  assert.equal((await s.refresh(client, current.refresh_token)).status, 200);
+});
+
+test("a refresh token in a JSON request must be a string", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const response = await s.json("/oauth/token", JSON.stringify({ grant_type: "refresh_token", refresh_token: [initial.refresh_token], client_id: client.client_id, client_secret: client.client_secret }));
+  assert.equal(response.status, 400);
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 200);
+});
+
+test("public client still rotates and rejects a reused refresh token", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({ token_endpoint_auth_method: "none" })).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const first = await s.refresh(client, initial.refresh_token);
+  assert.equal(first.status, 200);
+  const next = await first.json();
+  assert.ok(next.refresh_token !== initial.refresh_token);
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 400);
+  assert.equal((await s.call(next.access_token)).status, 401);
+});
+
+test("confidential refresh survives restart and requires client authentication", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const restarted = await isolated(t, { file: s.file });
+  assert.equal((await restarted.refresh({ ...client, client_secret: "bad" }, initial.refresh_token)).status, 401);
+  const response = await restarted.refresh(client, initial.refresh_token);
+  assert.equal(response.status, 200);
+  const next = await response.json();
+  assert.ok(next.refresh_token === initial.refresh_token);
+  assert.equal((await restarted.call(next.access_token)).status, 200);
+  assert.ok(!fs.readFileSync(s.file, "utf8").includes(initial.refresh_token));
+});
+
+test("confidential refresh extends the refresh lifetime", async (t) => {
+  let clock = Date.now();
+  const s = await isolated(t, { now: () => clock });
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  clock += 29 * 24 * 3_600_000;
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 200);
+  clock += 2 * 24 * 3_600_000;
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 200);
+});
+
 test("test_owner_pending_when_strangers_flood_registration_then_owner_still_signs_in", async (t) => {
   const s = await isolated(t);
   const owner = await (await s.register({ client_name: "Owner" })).json();
@@ -239,7 +313,7 @@ test("test_pending_client_id_when_altered_then_it_is_unknown", async (t) => {
 test("test_state_file_from_before_when_loaded_then_its_clients_and_tokens_still_work", async (t) => {
   const file = path.join(fs.mkdtempSync(path.join(DIR, "old-")), "oauth.json");
   const digest = (v) => crypto.createHash("sha256").update(v).digest("hex");
-  const row = (over) => ({ name: "Gemini", redirectUris: [REDIRECT], method: "client_secret_post", secret: digest("client-credential"), approved: true, at: "2026-01-01T00:00:00.000Z", ...over });
+  const row = (over) => ({ name: "Gemini", redirectUris: [REDIRECT], method: "client_secret_post", secret: digest("demo"), approved: true, at: "2026-01-01T00:00:00.000Z", ...over });
   const exp = Date.now() + 3_600_000;
   fs.writeFileSync(file, JSON.stringify({
     clients: { "gemini-web": row(), c_waiting: row({ approved: false, at: new Date().toISOString() }), c_stale: row({ approved: false }) },
@@ -250,7 +324,7 @@ test("test_state_file_from_before_when_loaded_then_its_clients_and_tokens_still_
   const s = await isolated(t, { file });
   for (let i = 0; i < 30; i++) await s.register({ client_name: `spam${i}` });
   assert.equal((await s.call("old-access")).status, 200);
-  assert.equal((await s.refresh({ client_id: "gemini-web", client_secret: "client-credential" }, "old-refresh")).status, 200);
+  assert.equal((await s.refresh({ client_id: "gemini-web", client_secret: "demo" }, "old-refresh")).status, 200);
   assert.equal((await s.approve({ client_id: "c_waiting" })).status, 302);
   assert.deepEqual(s.auth.clients().map((c) => c.id), ["gemini-web", "c_waiting"]);
 });
@@ -270,7 +344,7 @@ test("test_exact_callback_urls_when_another_path_on_the_host_registers_then_only
   const loose = await isolated(t);
   const other = new URL("/r/other", REDIRECT).href;
   const early = await (await loose.register({ redirect_uris: [REDIRECT, other] })).json();
-  const { redirectHosts } = loadConfig({ PUBLIC_URL: PUBLIC, GITHUB_TOKEN: "unused", APPROVAL_SECRET: SECRET, DATA_DIR: DIR, ALLOWED_REDIRECT_HOSTS: REDIRECT });
+  const { redirectHosts } = loadConfig({ PUBLIC_URL: PUBLIC, GITHUB_TOKEN: "none", APPROVAL_SECRET: SECRET, DATA_DIR: DIR, ALLOWED_REDIRECT_HOSTS: REDIRECT });
   const s = await isolated(t, { file: loose.file, redirectHosts });
   for (const uri of [other, `${REDIRECT}/more`, `${REDIRECT}?next=1`]) assert.equal((await s.register({ redirect_uris: [uri] })).status, 400);
   assert.equal((await s.register({ redirect_uris: [REDIRECT, other] })).status, 400);
@@ -302,7 +376,7 @@ test("test_revoke_command_when_the_server_is_in_the_middle_of_a_save_then_the_cl
   // time to finish here, which it can do only when nothing holds it back.
   during = () => {
     const child = spawn(process.execPath, [new URL("../bin/github-mcp.mjs", import.meta.url).pathname, "revoke", c.client_id], {
-      env: { DATA_DIR: path.dirname(s.file), PUBLIC_URL: PUBLIC, APPROVAL_SECRET: SECRET, GITHUB_TOKEN: "unused" },
+      env: { DATA_DIR: path.dirname(s.file), PUBLIC_URL: PUBLIC, APPROVAL_SECRET: SECRET, GITHUB_TOKEN: "none" },
       stdio: "ignore",
     });
     exit = once(child, "exit");
