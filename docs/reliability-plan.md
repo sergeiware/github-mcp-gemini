@@ -13,12 +13,18 @@ Investigate why our GitHub MCP connector frequently disconnects and why Gemini s
 3. MCP protocol versioning (2026-07-28 vs. legacy in src/rpc.mjs), tools/list caching (ttlMs), OAuth metadata/well-known routes, MAX_APPROVED client limits, and Gemini connector quirks.
 ```
 
+Follow-up prompt (2027-01-01):
+
+```text
+Resolve open questions directly, remove future hardware assumptions, update and merge the docs PRs, and export the Markdown document in the export doc viewer.
+```
+
 ## Table of Contents
 
 - [Summary](#summary)
 - [Verified Findings at HEAD](#verified-findings-at-head)
 - [Design Specification](#design-specification)
-  - [1. Family-Scoped Refresh Grace Window and Persistent Mode](#1-family-scoped-refresh-grace-window-and-persistent-mode)
+  - [1. Auto Confidential Persistent Linking, Public 60s Grace Rotation, and Revocation](#1-auto-confidential-persistent-linking-public-60s-grace-rotation-and-revocation)
   - [2. Zombie Approved-Client Pruning and Re-Approval Scope Retention](#2-zombie-approved-client-pruning-and-re-approval-scope-retention)
   - [3. Root Well-Known Discovery Routes, CORS Preflight, and Legacy Meta Tolerance](#3-root-well-known-discovery-routes-cors-preflight-and-legacy-meta-tolerance)
   - [4. Fast Non-Recursive get_tree, Large-Repo git ls-tree, and GET Retry](#4-fast-non-recursive-get_tree-large-repo-git-ls-tree-and-get-retry)
@@ -26,36 +32,40 @@ Investigate why our GitHub MCP connector frequently disconnects and why Gemini s
 
 ## Summary
 
-`github-mcp-gemini` remains zero-dependency on Node.js 22.13+ while closing four concrete reliability defects that cause Gemini custom connectors to disconnect or time out during multi-tab sessions and large-repository reads.
+`github-mcp-gemini` remains zero-dependency on Node.js 22.13+ while closing four concrete reliability defects that cause Gemini custom connectors to disconnect or time out during multi-tab sessions, cross-hour Persistent Linking refresh cycles, and large-repository reads.
 
 ## Verified Findings at HEAD
 
-1. **Zero-grace refresh rotation revokes active clients (`src/oauth.mjs:364-376`):** `ACCESS_MS` is 1 hour (`3_600_000 ms`). On `grant_type=refresh_token`, `grant()` deletes `hash(refresh_token)` from `store.refresh`, moves it straight into `store.used`, and calls `dropTokens(who.id)` on any second presentation. Concurrent Gemini tabs/workers refreshing after 1 hour—or a single HTTP retry across a proxy blip—hit `store.used` milliseconds later and wipe the newly minted token pair. Furthermore, Google's Connected Apps OAuth 2.1 Persistent Linking documentation advises servers to support non-rotating refresh tokens when clients reuse the initial refresh token across refresh cycles.
+1. **Zero-grace refresh rotation revokes confidential Persistent Linking and concurrent tabs (`src/oauth.mjs:364-376`):** `ACCESS_MS` is 1 hour (`3_600_000 ms`). On `grant_type=refresh_token`, `grant()` deletes `hash(refresh_token)` from `store.refresh`, moves it straight into `store.used`, and calls `dropTokens(who.id)` on any repeat presentation. Google's Connected Apps OAuth 2.1 guide (`https://developers.google.com/connected-apps/mcp/oauth`) explicitly instructs servers to implement **Persistent Linking** by returning the exact same refresh token and extending its expiry so concurrent refreshes or missed rotation updates never unlink the user. Under OAuth 2.1 Section 4.3.1, confidential clients (`client_secret_post` / `client_secret_basic`, which Gemini uses via Dynamic Client Registration) already sender-constrain refresh tokens with `client_secret`, whereas only public PKCE clients (`token_endpoint_auth_method: "none"`) require refresh-token rotation.
 2. **Zombie approved clients fill `MAX_APPROVED = 20` and re-approval resets scope to `read` (`src/oauth.mjs:25, 30, 178-185, 240`):** `pruneClients()` prunes only unapproved clients. Approved clients whose access and refresh tokens have all expired or been dropped stay in `store.clients` forever until `full()` blocks `/oauth/register` with HTTP `400`. In addition, `GET /oauth/authorize` always pre-selects `DEFAULT_NEW_SCOPE = "read"`, silently downgrading an already-approved `"merge"` client if the owner re-approves without re-selecting `"merge"`.
-3. **Root `/.well-known/*` 404s, missing `OPTIONS` CORS preflight, and `_meta` legacy rejection (`src/oauth.mjs:136-143`, `src/http.mjs:75-102`, `src/rpc.mjs:74-77`):** When `PUBLIC_URL` ends in `/mcp`, root `GET /.well-known/oauth-protected-resource` (shown in `docs/setup.md`) and `GET /.well-known/oauth-authorization-server` return `404`. `serveHttp` also lacks an `OPTIONS` `204` CORS handler (unlike `src/web.mjs`), and `src/rpc.mjs` returns `-32022` if a client passes a supported `LEGACY` version string inside `_meta["io.modelcontextprotocol/protocolVersion"]`.
+3. **Root `/.well-known/*` 404s, missing `OPTIONS` CORS preflight, missing `/oauth/revoke`, and `_meta` legacy rejection (`src/oauth.mjs:136-143`, `src/http.mjs:75-102`, `src/rpc.mjs:74-77`):** When `PUBLIC_URL` ends in `/mcp`, root `GET /.well-known/oauth-protected-resource` (shown in `docs/setup.md`) and `GET /.well-known/oauth-authorization-server` return `404`. `serveHttp` also lacks an `OPTIONS` `204` CORS handler (unlike `src/web.mjs`), `src/oauth.mjs` lacks `POST /oauth/revoke` (RFC 7009) for clean unlinking, and `src/rpc.mjs` returns `-32022` if a client passes a supported `LEGACY` version string inside `_meta["io.modelcontextprotocol/protocolVersion"]`.
 4. **Unconditional `recursive=1` in `get_tree` and unretried `read_files` bursts (`src/tools/read.mjs:153, 204-207`, `src/github.mjs:13, 270`):** `get_tree` requests `?recursive=1` on the repository root tree even when `recursive` is `false`, timing out at `REQUEST_TIMEOUT_MS = 25_000` on multi-gigabyte monorepos. `read_files` fires up to 10 parallel `GET` requests without transient socket retry and catches only `GitHubError`, failing the whole batch on a single `TypeError: fetch failed`.
 
 ## Design Specification
 
-### 1. Family-Scoped Refresh Grace Window and Persistent Mode
+### 1. Auto Confidential Persistent Linking, Public 60s Grace Rotation, and Revocation
 
 - **Configurable TTLs and mode (`src/config.mjs`, `src/oauth.mjs`):**
   - `OAUTH_ACCESS_TTL_MS` (constructor `accessMs`, default `3_600_000` for unit-test backwards compatibility; production deployments may set `43_200_000` for 12 hours).
   - `OAUTH_REFRESH_TTL_MS` (constructor `refreshMs`, default `30 * 24 * 3_600_000`).
   - `OAUTH_REFRESH_GRACE_MS` (constructor `refreshGraceMs`, default `60_000`).
-  - `OAUTH_REFRESH_MODE` (constructor `refreshMode`, `"grace"` default or `"persistent"`).
+  - `OAUTH_REFRESH_MODE` (constructor `refreshMode`, `"auto"` default, `"persistent"`, or `"grace"`).
 - **Token family metadata:** Tag `store.access` and `store.refresh` entries with `{ client, family, gen, exp }` (legacy entries without `family` default to `"legacy:" + client`, `gen: 0`).
-- **60-second in-memory grace replay (`refreshMode = "grace"`):**
+- **Confidential Persistent Linking (`refreshMode === "auto"` with `Boolean(client.secret)`, or `refreshMode === "persistent"`):**
+  - Verify client credentials (`client_secret_post` or `client_secret_basic`) and active `store.refresh[key]`.
+  - Mint a fresh `access_token` in the same `family`, extend `store.refresh[key].exp = now() + refreshMs`, save, and return the presented `refresh_token` unchanged. Concurrent tabs and Google Persistent Linking refreshes become completely idempotent and race-free.
+- **Public PKCE 60-second grace rotation (`refreshMode === "auto"` with `client.method === "none"`, or `refreshMode === "grace"`):**
   - Maintain an in-memory `Map` (`graceCache`) mapping `hash(oldRefresh)` to `{ client, family, gen, until: now + refreshGraceMs, accessExp, reply }`. Never write cleartext tokens to `oauth.json`.
   - If `hash(refresh_token)` is in `store.used`:
     - Return HTTP `200` with the cached `reply` (updating `expires_in`) when `graceCache` holds a non-expired entry for the same `client`, the client still exists in `store.clients`, and no token in `family` has advanced past `gen + 1`.
     - Otherwise call `dropFamily(who.id, usedRow.family)` (revoking only that token family rather than unrelated families on the same client) and return HTTP `400` `{ "error": "invalid_grant" }`.
-- **Non-rotating mode (`refreshMode = "persistent"`):** Mint a fresh `access_token` in the same `family`, extend `store.refresh[key].exp = now() + refreshMs`, and return the presented `refresh_token` unchanged.
+- **RFC 7009 Revocation (`POST ${route}/oauth/revoke`):**
+  - Advertise `revocation_endpoint: at("/oauth/revoke")` in `metadata`. Authenticate confidential clients if `client.secret` is set, drop the token family matching `params.token` (access or refresh), save, and return HTTP `200`.
 
 ### 2. Zombie Approved-Client Pruning and Re-Approval Scope Retention
 
 - In `pruneClients()`, remove any `approved: true` client that has zero active `store.access` and zero active `store.refresh` rows and whose `Date.parse(c.approvedAt ?? c.at)` is older than `CODE_MS` (`5 * 60_000 ms`, protecting newly approved clients awaiting `/oauth/token` exchange).
-- Increase `MAX_APPROVED` from `20` to `64` (configurable via `maxApproved` option in `createOAuth` so existing cap unit tests can pass `maxApproved: 20`).
+- Increase `MAX_APPROVED` from `20` to `64` (configurable via `OAUTH_MAX_APPROVED` / `maxApproved` option in `createOAuth` so existing cap unit tests can pass `maxApproved: 20`).
 - On `GET /oauth/authorize`, pre-select `client.scope` when `client.approved === true`, while keeping `"read"` pre-selected for all unapproved `client_id`s.
 
 ### 3. Root Well-Known Discovery Routes, CORS Preflight, and Legacy Meta Tolerance
@@ -76,9 +86,9 @@ Investigate why our GitHub MCP connector frequently disconnects and why Gemini s
 ## Regression Test Plan
 
 1. **`test/oauth.test.mjs`:**
-   - Concurrent/within-grace `refresh()` calls with `R_1` return `200` with the identical `(A_2, R_2)` pair and keep `A_2` valid.
-   - Advancing `clock` past `refreshGraceMs + 1` (or rotating `R_2 -> R_3` first and then replaying `R_1`) returns `400 invalid_grant` and revokes that token family while a second family on the same client stays `200`.
-   - `refreshMode: "persistent"` returns the identical `refresh_token` across multiple refresh cycles and extends its expiry.
+   - Confidential `client_secret_post` client in default `"auto"` mode returns the identical `refresh_token` with extended expiry across sequential and concurrent `refresh()` calls (`200 OK`, Google Persistent Linking).
+   - Public `token_endpoint_auth_method: "none"` client in `"auto"` mode rotates refresh tokens, returns `200` with the cached `(A_2, R_2)` pair on repeat `R_1` presentation within `refreshGraceMs`, and revokes only that token family (`400 invalid_grant`) when `clock` advances past `refreshGraceMs + 1` or after `R_2 -> R_3` rotation.
+   - `POST /oauth/revoke` revokes the presented token's family and returns `200`.
    - Approved clients with expired/revoked tokens older than `CODE_MS` are pruned on `save()`, while newly approved clients within `CODE_MS` survive.
    - Re-opening `GET /oauth/authorize` for an approved `"merge"` client pre-selects `"merge"`, while unapproved clients still pre-select `"read"` even with `?access_level=merge`.
    - Root `/.well-known/*` routes return `200`, and `OPTIONS` preflights on `/mcp` and `/oauth/token` return `204` with CORS headers.
