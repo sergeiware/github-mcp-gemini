@@ -1,10 +1,10 @@
-# OAuth Refresh Resilience, Discovery, and Large-Repo Read Plan
+# OAuth Refresh Resilience, Discovery, Large-Repo Read, and One-Click PR Plan
 
 ## Founding Ask
 
 - **App:** Gemini web app (`gemini.google.com`)
 - **Date:** 2027-01-01
-- **Privacy note (public repository):** Private host aliases, custom personal domain names, and internal harness repository file paths from the user's multi-repo prompt have been omitted from this public repository document; the full host-deployment design lives in the private harness repository.
+- **Privacy note (public repository):** Private host aliases, custom personal domain names, and internal harness repository file paths from the user's multi-repo prompts have been omitted from this public repository document; the full host-deployment design lives in the private harness repository.
 
 ```text
 Investigate why our GitHub MCP connector frequently disconnects and why Gemini sessions constantly think it is unavailable, disconnected, or missing. Audit:
@@ -13,10 +13,16 @@ Investigate why our GitHub MCP connector frequently disconnects and why Gemini s
 3. MCP protocol versioning (2026-07-28 vs. legacy in src/rpc.mjs), tools/list caching (ttlMs), OAuth metadata/well-known routes, MAX_APPROVED client limits, and Gemini connector quirks.
 ```
 
-Follow-up prompt (2027-01-01):
+Follow-up prompt 1 (2027-01-01):
 
 ```text
 Resolve open questions directly, remove future hardware assumptions, update and merge the docs PRs, and export the Markdown document in the export doc viewer.
+```
+
+Follow-up prompt 2 (2027-01-01):
+
+```text
+Also investigate why Gemini constantly asks for tool permissions in new chat sessions even when all tools on the GitHub MCP connector are set to Allow in Connector Settings, document the root cause and fix, clean up branches and PRs, merge into main, and export all updated docs in the export doc viewer.
 ```
 
 ## Table of Contents
@@ -28,11 +34,12 @@ Resolve open questions directly, remove future hardware assumptions, update and 
   - [2. Zombie Approved-Client Pruning and Re-Approval Scope Retention](#2-zombie-approved-client-pruning-and-re-approval-scope-retention)
   - [3. Root Well-Known Discovery Routes, CORS Preflight, and Legacy Meta Tolerance](#3-root-well-known-discovery-routes-cors-preflight-and-legacy-meta-tolerance)
   - [4. Fast Non-Recursive get_tree, Large-Repo git ls-tree, and GET Retry](#4-fast-non-recursive-get_tree-large-repo-git-ls-tree-and-get-retry)
+  - [5. Atomic ship_pull_request One-Click Write Tool and Gemini Permission Hygiene](#5-atomic-ship_pull_request-one-click-write-tool-and-gemini-permission-hygiene)
 - [Regression Test Plan](#regression-test-plan)
 
 ## Summary
 
-`github-mcp-gemini` remains zero-dependency on Node.js 22.13+ while closing four concrete reliability defects that cause Gemini custom connectors to disconnect or time out during multi-tab sessions, cross-hour Persistent Linking refresh cycles, and large-repository reads.
+`github-mcp-gemini` remains zero-dependency on Node.js 22.13+ while closing five concrete reliability and UX defects that cause Gemini custom connectors to disconnect, time out on large monorepos, or trigger repeated confirmation prompts across new chat sessions.
 
 ## Verified Findings at HEAD
 
@@ -40,6 +47,11 @@ Resolve open questions directly, remove future hardware assumptions, update and 
 2. **Zombie approved clients fill `MAX_APPROVED = 20` and re-approval resets scope to `read` (`src/oauth.mjs:25, 30, 178-185, 240`):** `pruneClients()` prunes only unapproved clients. Approved clients whose access and refresh tokens have all expired or been dropped stay in `store.clients` forever until `full()` blocks `/oauth/register` with HTTP `400`. In addition, `GET /oauth/authorize` always pre-selects `DEFAULT_NEW_SCOPE = "read"`, silently downgrading an already-approved `"merge"` client if the owner re-approves without re-selecting `"merge"`.
 3. **Root `/.well-known/*` 404s, missing `OPTIONS` CORS preflight, missing `/oauth/revoke`, and `_meta` legacy rejection (`src/oauth.mjs:136-143`, `src/http.mjs:75-102`, `src/rpc.mjs:74-77`):** When `PUBLIC_URL` ends in `/mcp`, root `GET /.well-known/oauth-protected-resource` (shown in `docs/setup.md`) and `GET /.well-known/oauth-authorization-server` return `404`. `serveHttp` also lacks an `OPTIONS` `204` CORS handler (unlike `src/web.mjs`), `src/oauth.mjs` lacks `POST /oauth/revoke` (RFC 7009) for clean unlinking, and `src/rpc.mjs` returns `-32022` if a client passes a supported `LEGACY` version string inside `_meta["io.modelcontextprotocol/protocolVersion"]`.
 4. **Unconditional `recursive=1` in `get_tree` and unretried `read_files` bursts (`src/tools/read.mjs:153, 204-207`, `src/github.mjs:13, 270`):** `get_tree` requests `?recursive=1` on the repository root tree even when `recursive` is `false`, timing out at `REQUEST_TIMEOUT_MS = 25_000` on multi-gigabyte monorepos. `read_files` fires up to 10 parallel `GET` requests without transient socket retry and catches only `GitHubError`, failing the whole batch on a single `TypeError: fetch failed`.
+5. **Repeated Gemini permission popups across new chats (`support.google.com/gemini/answer/17209137`, threads `477912799` & `204879`, PRs `#3` / `#5` / `#7`):**
+   - **Hardcoded write gate:** Google's Custom Apps policy currently requires manual confirmation on **every** write call (`readOnlyHint: false`), ignoring saved `"Allow"` settings on writes while honoring `"Allow"` silently on `readOnlyHint: true` read tools.
+   - **In-chat `"Always allow"` state-reset bug:** Clicking `"Always allow"` on a write confirmation popup inside a Gemini chat flips saved Web Connector Settings back to `"Always ask"` (Google bug `477912799`), causing the **next new chat session** to start prompting on read-only tools too.
+   - **Annotation constraint (`PR #3` vs `PR #5`):** Setting `openWorldHint: false` was tested in PR `#3` and reverted in PR `#5` because `openWorldHint: false` made Gemini prompt on every read call without an `"Always allow"` choice. Read tools must keep `{ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }`.
+   - **4-call PR write amplification:** Shipping one PR currently requires 4 separate write calls (`commit_files`/`patch_files` -> `create_or_update_pull_request` -> `merge_pull_request` -> `delete_branch`), multiplying write popups 4x.
 
 ## Design Specification
 
@@ -83,6 +95,16 @@ Resolve open questions directly, remove future hardware assumptions, update and 
   - Retry un-aborted `GET`/`HEAD` requests once (`150-300 ms` backoff) in `send()` on network `TypeError` or HTTP `502`/`503`/`504`.
   - Bound `read_files` concurrency to 5 and catch per-file transport errors inside `one()` so sibling files in the same call still return cleanly.
 
+### 5. Atomic ship_pull_request One-Click Write Tool and Gemini Permission Hygiene
+
+- **`ship_pull_request` (`src/tools/collab.mjs` + shared commit/patch helpers exported from `src/tools/git.mjs`):**
+  - Flat Gemini-safe `inputSchema` (using only `ALLOWED` keywords in `test/rpc.test.mjs`, description containing `"always call this tool"`, registered as `write: true` in `test/scopes.test.mjs` with `annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }`).
+  - Accepts `owner`, `repo`, `branch` (feature branch only; refused on default and protected branches), `message`, optional `files` and/or `patches`, `create_from`, `expected_head_sha`, `title` (PR title), `body` (PR body), `base` (target base branch, default `default_branch`), `draft`, optional `merge_method` (`"merge" | "squash" | "rebase"`), and optional `delete_branch` (boolean, defaults to `true` when `merge_method` is set).
+  - Fails closed before any write if `merge_method` is set while `scope !== "merge"`, or if `branch` is default/protected. Otherwise writes one atomic verified commit on `branch`, opens or updates the PR into `base`, optionally merges pinned to that exact commit SHA (including `checksNote`), and optionally deletes the merged feature branch—collapsing 4 Gemini write confirmation popups into **1 `"Allow once"` click**.
+- **Per-row `scripts/gemini-allow-tools.mjs` & `docs/setup.md` updates:**
+  - Enhance `scripts/gemini-allow-tools.mjs` to inspect and set any individual `"Always ask"` per-tool rows on the Connector page to `"Allow"` after clicking the top-level `"Allow"` control (catching newly added tools after schema updates).
+  - Expand `docs/setup.md` Section 5 to explain why writes still prompt once (`support.google.com/gemini/answer/17209137`), why clicking `"Always allow"` in chat must be avoided (resets saved read permissions back to `"Always ask"`), and how to remove duplicate stale connector entries at `https://myaccount.google.com/linkedapps`.
+
 ## Regression Test Plan
 
 1. **`test/oauth.test.mjs`:**
@@ -92,9 +114,10 @@ Resolve open questions directly, remove future hardware assumptions, update and 
    - Approved clients with expired/revoked tokens older than `CODE_MS` are pruned on `save()`, while newly approved clients within `CODE_MS` survive.
    - Re-opening `GET /oauth/authorize` for an approved `"merge"` client pre-selects `"merge"`, while unapproved clients still pre-select `"read"` even with `?access_level=merge`.
    - Root `/.well-known/*` routes return `200`, and `OPTIONS` preflights on `/mcp` and `/oauth/token` return `204` with CORS headers.
-2. **`test/rpc.test.mjs`:**
+2. **`test/rpc.test.mjs` & `test/scopes.test.mjs`:**
    - `_meta["io.modelcontextprotocol/protocolVersion"] = "2025-11-25"` succeeds with legacy framing, `"2026-07-28"` succeeds with `resultType: "complete"`, and `"2030-01-01"` returns `-32022`.
-3. **`test/read-tools.test.mjs`:**
-   - `get_tree` with `recursive: false` never sends `recursive=1` in the GitHub API query string.
-   - `get_tree` with `recursive: true` on a repository with `size > 50_000` uses `checkouts.listTree`.
+   - `ship_pull_request` passes the `plain()` flat-schema check in `test/rpc.test.mjs`, is registered as `"write"` in `test/scopes.test.mjs`, allows commit + PR creation under `"write"` scope, and refuses `merge_method` unless `scope === "merge"`.
+3. **`test/read-tools.test.mjs` & `test/write-tools.test.mjs`:**
+   - `get_tree` with `recursive: false` never sends `recursive=1` in the GitHub API query string; `get_tree` with `recursive: true` on a repository with `size > 50_000` uses `checkouts.listTree`.
    - `read_files` retries a single transient `TypeError("fetch failed")` on `GET` and isolates a persistent per-file network error without failing sibling paths.
+   - `ship_pull_request` commits files or patches, opens/updates a PR, merges pinned to the committed SHA, and deletes the feature branch in one call while refusing default or protected branches.
