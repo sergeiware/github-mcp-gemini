@@ -235,11 +235,20 @@ export function readTools(ctx) {
           if (isBinary(buf)) return { p, text: `${p}: binary file, ${buf.length} bytes. Not shown.` };
           return { p, body: buf.toString("utf8") };
         } catch (e) {
+          if (signal?.aborted) throw e;
           if (e.name === "GitHubError") return { p, text: `${p}: ${e.message}` };
+          if (e instanceof TypeError) return { p, text: `${p}: transport error while reading this file` };
           throw e;
         }
       };
-      const results = await Promise.all(paths.map(one));
+      const results = new Array(paths.length);
+      let cursor = 0;
+      await Promise.all(Array.from({ length: Math.min(paths.length, 5) }, async () => {
+        while (cursor < paths.length) {
+          const index = cursor++;
+          results[index] = await one(paths[index]);
+        }
+      }));
 
       let budget = MAX_TOTAL_CHARS;
       const out = [];
