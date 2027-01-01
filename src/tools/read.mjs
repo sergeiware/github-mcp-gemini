@@ -163,14 +163,28 @@ export function readTools(ctx) {
       const dir = (str(args, "path", { max: 1000 }) ?? "").replace(/^\/+|\/+$/g, "");
       const recursive = bool(args, "recursive");
       const at = await resolve(base, ref, signal);
-      const tree = await gh.get(`${base}/git/trees/${seg(at.tree)}`, { query: { recursive: 1 }, signal });
       const prefix = dir ? `${dir}/` : "";
-      let entries = tree.tree.filter((e) => e.path.startsWith(prefix) && e.path !== dir);
-      if (!recursive) entries = entries.filter((e) => !e.path.slice(prefix.length).includes("/"));
-      if (dir && entries.length === 0) {
-        const self = tree.tree.find((e) => e.path === dir);
-        if (self?.type === "blob") throw new ToolError(`${dir} is a file, not a directory. Read it with read_files.`);
-        throw new ToolError(`No directory ${dir} at ${at.ref}.`);
+      let tree;
+      let entries;
+      if (!recursive) {
+        let sha = at.tree;
+        for (const part of dir ? dir.split("/") : []) {
+          tree = await gh.get(`${base}/git/trees/${seg(sha)}`, { signal });
+          const child = tree.tree.find((entry) => entry.path === part);
+          if (child?.type === "blob") throw new ToolError(`${dir} is a file, not a directory. Read it with read_files.`);
+          if (!child || child.type !== "tree") throw new ToolError(`No directory ${dir} at ${at.ref}.`);
+          sha = child.sha;
+        }
+        tree = await gh.get(`${base}/git/trees/${seg(sha)}`, { signal });
+        entries = tree.tree.map((entry) => ({ ...entry, path: prefix + entry.path }));
+      } else {
+        tree = await gh.get(`${base}/git/trees/${seg(at.tree)}`, { query: { recursive: 1 }, signal });
+        entries = tree.tree.filter((e) => e.path.startsWith(prefix) && e.path !== dir);
+        if (dir && entries.length === 0) {
+          const self = tree.tree.find((e) => e.path === dir);
+          if (self?.type === "blob") throw new ToolError(`${dir} is a file, not a directory. Read it with read_files.`);
+          throw new ToolError(`No directory ${dir} at ${at.ref}.`);
+        }
       }
       const lines = entries.slice(0, MAX_TREE_ENTRIES).map((e) => (e.type === "tree" ? `${e.path}/` : e.type === "commit" ? `${e.path}  (submodule)` : `${e.path}  ${e.size ?? 0} B`));
       const head = `${entries.length} entries under ${dir || "the root"} at ${at.ref} (${at.sha.slice(0, 7)}):`;
@@ -221,11 +235,20 @@ export function readTools(ctx) {
           if (isBinary(buf)) return { p, text: `${p}: binary file, ${buf.length} bytes. Not shown.` };
           return { p, body: buf.toString("utf8") };
         } catch (e) {
+          if (signal?.aborted) throw e;
           if (e.name === "GitHubError") return { p, text: `${p}: ${e.message}` };
+          if (e instanceof TypeError) return { p, text: `${p}: transport error while reading this file` };
           throw e;
         }
       };
-      const results = await Promise.all(paths.map(one));
+      const results = new Array(paths.length);
+      let cursor = 0;
+      await Promise.all(Array.from({ length: Math.min(paths.length, 5) }, async () => {
+        while (cursor < paths.length) {
+          const index = cursor++;
+          results[index] = await one(paths[index]);
+        }
+      }));
 
       let budget = MAX_TOTAL_CHARS;
       const out = [];
