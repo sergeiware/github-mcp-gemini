@@ -47,9 +47,10 @@ export function serveHttp({ server, adminToken = null, oauth = null, route, port
 
   const listener = http.createServer(async (req, res) => {
     const began = Date.now();
+    let cors = {};
     const send = (code, body = null, headers = {}) => {
       const out = body === null ? "" : JSON.stringify(body);
-      res.writeHead(code, { ...(body === null ? {} : { "content-type": "application/json" }), "content-length": Buffer.byteLength(out), "cache-control": "no-store", ...headers });
+      res.writeHead(code, { ...(body === null ? {} : { "content-type": "application/json" }), "content-length": Buffer.byteLength(out), "cache-control": "no-store", ...cors, ...headers });
       res.end(out);
     };
     const html = (code, page) => {
@@ -71,6 +72,10 @@ export function serveHttp({ server, adminToken = null, oauth = null, route, port
     };
     try {
       const pathname = new URL(req.url, "http://local").pathname;
+      if (pathname === route || (oauth && oauth.handles(pathname))) {
+        cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "content-type, authorization, mcp-protocol-version, mcp-method" };
+        if (req.method === "OPTIONS") return send(204);
+      }
       const icon = req.method === "GET" || req.method === "HEAD" ? favicon(pathname) : null;
       if (icon) {
         res.writeHead(200, { "content-type": icon.type, "content-length": Buffer.byteLength(icon.body), "cache-control": "public, max-age=86400" });
