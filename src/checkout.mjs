@@ -12,6 +12,7 @@ const FETCH_LIMIT_MS = 10 * 60_000;
 
 export function createCheckouts({ dataDir, cloneUrl = "https://github.com", tokenFor }) {
   const pending = new Map();
+  const queues = new Map();
 
   async function env(owner) {
     const basic = Buffer.from(`x-access-token:${await tokenFor(owner)}`).toString("base64");
@@ -29,8 +30,9 @@ export function createCheckouts({ dataDir, cloneUrl = "https://github.com", toke
     const local = `refs/cache/${crypto.createHash("sha256").update(ref).digest("hex").slice(0, 32)}`;
     const key = `${gitDir} ${local}`;
     if (!pending.has(key)) {
-      const done = download(owner, repo, ref, gitDir, local).finally(() => pending.delete(key));
-      done.catch(() => {});
+      // Concurrent shallow fetches into one repository collide on shallow.lock.
+      const done = (queues.get(gitDir) ?? Promise.resolve()).then(() => download(owner, repo, ref, gitDir, local)).finally(() => pending.delete(key));
+      queues.set(gitDir, done.catch(() => {}));
       pending.set(key, done);
     }
     return { gitDir, local, done: pending.get(key) };
@@ -85,5 +87,61 @@ export function createCheckouts({ dataDir, cloneUrl = "https://github.com", toke
     });
   }
 
-  return { grep };
+  async function listTree({ owner, repo, ref, prefix = "", max = 2000, waitMs = 25_000, timeMs = 20_000, signal }) {
+    const { gitDir, local, done } = fetchRef(owner, repo, ref);
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, waitMs, "late"); });
+    try {
+      if ((await Promise.race([done, late])) === "late") throw new ToolError("The repository copy is still downloading. Try the tree request again in one minute.");
+    } catch (e) {
+      if (e instanceof ToolError) throw e;
+      throw new ToolError("The repository copy could not be downloaded. Check that the ref exists.");
+    } finally {
+      clearTimeout(timer);
+    }
+    if (signal?.aborted) throw signal.reason;
+    if (prefix) {
+      let type;
+      try {
+        type = (await run("git", ["--git-dir", gitDir, "cat-file", "-t", `${local}:${prefix}`], { signal, timeout: timeMs })).stdout.trim();
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        throw new ToolError(`No directory ${prefix} at ${ref}.`);
+      }
+      if (type !== "tree") throw new ToolError(`${prefix} is a file, not a directory. Read it with read_files.`);
+    }
+    return new Promise((resolve, reject) => {
+      const args = ["--git-dir", gitDir, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", local];
+      if (prefix) args.push("--", `:(literal)${prefix}`);
+      const child = spawn("git", args, { stdio: ["ignore", "pipe", "ignore"], signal });
+      const entries = [];
+      let rest = Buffer.alloc(0);
+      let truncated = false;
+      let timedOut = false;
+      const deadline = setTimeout(() => { timedOut = true; child.kill(); }, timeMs);
+      child.stdout.on("data", (chunk) => {
+        rest = Buffer.concat([rest, chunk]);
+        let at;
+        while ((at = rest.indexOf(0)) !== -1) {
+          const row = rest.subarray(0, at).toString("utf8");
+          rest = rest.subarray(at + 1);
+          const m = /^\d+\s+(\w+)\s+[0-9a-f]+\s+(-|\d+)\t([\s\S]*)$/.exec(row);
+          // -t also emits the parents of a nested path; they are not part of its listing.
+          if (!m || (prefix && !m[3].startsWith(`${prefix}/`))) continue;
+          if (entries.length >= max) { truncated = true; child.kill(); return; }
+          entries.push({ type: m[1], size: m[2] === "-" ? null : Number(m[2]), path: m[3] });
+        }
+      });
+      child.on("error", (e) => { clearTimeout(deadline); reject(e); });
+      child.on("close", (code) => {
+        clearTimeout(deadline);
+        if (signal?.aborted) return reject(signal.reason);
+        if (timedOut) return reject(new ToolError("Listing the repository took too long. Ask for a narrower path."));
+        if (code !== 0 && !truncated) return reject(new ToolError("The repository tree could not be listed."));
+        resolve({ entries, truncated });
+      });
+    });
+  }
+
+  return { grep, listTree };
 }
