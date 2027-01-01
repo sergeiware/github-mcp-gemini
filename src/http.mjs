@@ -126,7 +126,8 @@ export function serveHttp({ server, adminToken = null, oauth = null, route, port
       // called, what, and how long it took.
       const tool = message?.method === "tools/call" ? ` ${String(message.params?.name ?? "?").slice(0, 60)}` : "";
       const failed = answer?.error ? ` error ${answer.error.code}` : answer?.result?.isError ? ` tool-error (${answer.reason ?? "?"})` : " ok";
-      log(`${String(message?.method).slice(0, 60)}${tool}${failed} in ${Date.now() - began} ms (${client})`);
+      const size = answer === null ? 0 : Buffer.byteLength(JSON.stringify(answer));
+      log(`${String(message?.method).slice(0, 60)}${tool}${failed} in ${Date.now() - began} ms, ${size} bytes (${client})`);
       if (answer === null) return send(202);
       send(200, answer);
     } catch (e) {
