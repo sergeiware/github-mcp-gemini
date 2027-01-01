@@ -8,6 +8,7 @@
 // - https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
 // - https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app
 import crypto from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 
 const API_VERSION = "2022-11-28";
 const REQUEST_TIMEOUT_MS = 25_000;
@@ -264,7 +265,8 @@ export function createGitHub({ token, installations, userToken = null, userToken
     const url = new URL(base + path);
     for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-    const res = await fetch(url, {
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const options = {
       method,
       headers: {
         accept,
@@ -274,8 +276,24 @@ export function createGitHub({ token, installations, userToken = null, userToken
         ...(body !== undefined ? { "content-type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
+      signal: requestSignal,
+    };
+    const retryable = ["GET", "HEAD"].includes(String(method).toUpperCase());
+    let res;
+    let retried = false;
+    try {
+      res = await fetch(url, options);
+    } catch (error) {
+      if (!retryable || !(error instanceof TypeError) || requestSignal.aborted) throw error;
+      await delay(200, undefined, { signal: requestSignal });
+      retried = true;
+      res = await fetch(url, options);
+    }
+    if (retryable && !retried && [502, 503, 504].includes(res.status) && !requestSignal.aborted) {
+      await res.body?.cancel();
+      await delay(200, undefined, { signal: requestSignal });
+      res = await fetch(url, options);
+    }
     if (!res.ok && res.status !== 304) {
       let message = res.statusText || "error";
       try {
