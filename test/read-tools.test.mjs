@@ -21,7 +21,8 @@ const routes = {
   [`GET ${R}/commits/feature/x`]: { body: { sha: "b".repeat(40), commit: { tree: { sha: "u".repeat(40) } } } },
   [`GET ${R}/git/trees/${"t".repeat(40)}`]: (u) => ({ body: { truncated: false, tree: u.searchParams.get("recursive")
     ? [{ path: "README.md", type: "blob", size: 10 }, { path: "src", type: "tree" }, { path: "src/index.ts", type: "blob", size: 99 }, { path: "src/lib", type: "tree" }, { path: "src/lib/a.ts", type: "blob", size: 5 }]
-    : [{ path: "README.md", type: "blob", size: 10 }, { path: "src", type: "tree" }] } }),
+    : [{ path: "README.md", type: "blob", size: 10 }, { path: "src", type: "tree", sha: "source-tree" }] } }),
+  [`GET ${R}/git/trees/source-tree`]: { body: { truncated: false, tree: [{ path: "index.ts", type: "blob", size: 99 }, { path: "lib", type: "tree", sha: "lib-tree" }] } },
   [`GET ${R}/readme`]: { raw: "# App\nHello" },
   [`GET ${R}/contents/src/index.ts`]: { raw: Array.from({ length: 2500 }, (_, i) => `line ${i + 1}`).join("\n") + "\n" },
   [`GET ${R}/contents/logo.png`]: { raw: Buffer.from([0x89, 0x50, 0x00, 0x01]) },
