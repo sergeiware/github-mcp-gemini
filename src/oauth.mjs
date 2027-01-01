@@ -133,9 +133,12 @@ export function createOAuth({ approvalSecret, publicUrl, route, file, redirectHo
     scopes_supported: [...SCOPES],
     resource_name: title,
   };
-  const resourceMetadataUrl = at("/.well-known/oauth-protected-resource");
+  const resourceMetadataUrl = `${base.origin}/.well-known/oauth-protected-resource${route}`;
 
   const wellKnown = {
+    "/.well-known/oauth-protected-resource": resource,
+    "/.well-known/oauth-authorization-server": metadata,
+    "/.well-known/openid-configuration": metadata,
     [`${route}/.well-known/oauth-protected-resource`]: resource,
     [`/.well-known/oauth-protected-resource${route}`]: resource,
     [`${route}/.well-known/oauth-authorization-server`]: metadata,
