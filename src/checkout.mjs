@@ -12,6 +12,7 @@ const FETCH_LIMIT_MS = 10 * 60_000;
 
 export function createCheckouts({ dataDir, cloneUrl = "https://github.com", tokenFor }) {
   const pending = new Map();
+  const queues = new Map();
 
   async function env(owner) {
     const basic = Buffer.from(`x-access-token:${await tokenFor(owner)}`).toString("base64");
@@ -29,8 +30,9 @@ export function createCheckouts({ dataDir, cloneUrl = "https://github.com", toke
     const local = `refs/cache/${crypto.createHash("sha256").update(ref).digest("hex").slice(0, 32)}`;
     const key = `${gitDir} ${local}`;
     if (!pending.has(key)) {
-      const done = download(owner, repo, ref, gitDir, local).finally(() => pending.delete(key));
-      done.catch(() => {});
+      // Concurrent shallow fetches into one repository collide on shallow.lock.
+      const done = (queues.get(gitDir) ?? Promise.resolve()).then(() => download(owner, repo, ref, gitDir, local)).finally(() => pending.delete(key));
+      queues.set(gitDir, done.catch(() => {}));
       pending.set(key, done);
     }
     return { gitDir, local, done: pending.get(key) };
@@ -124,7 +126,8 @@ export function createCheckouts({ dataDir, cloneUrl = "https://github.com", toke
           const row = rest.subarray(0, at).toString("utf8");
           rest = rest.subarray(at + 1);
           const m = /^\d+\s+(\w+)\s+[0-9a-f]+\s+(-|\d+)\t([\s\S]*)$/.exec(row);
-          if (!m || m[3] === prefix) continue;
+          // -t also emits the parents of a nested path; they are not part of its listing.
+          if (!m || (prefix && !m[3].startsWith(`${prefix}/`))) continue;
           if (entries.length >= max) { truncated = true; child.kill(); return; }
           entries.push({ type: m[1], size: m[2] === "-" ? null : Number(m[2]), path: m[3] });
         }
