@@ -62,3 +62,10 @@ test("bad bodies, batches and other paths are refused", async () => {
 test("the log has no token", () => {
   assert.ok(!logs.join("\n").includes("good"));
 });
+
+test("the log gives the size of each answer in bytes", async () => {
+  const answered = await (await post({ jsonrpc: "2.0", id: 9, method: "tools/list" }, "good")).text();
+  assert.match(logs.at(-1), new RegExp(`^tools/list ok in \\d+ ms, ${Buffer.byteLength(answered)} bytes \\(client-1\\)$`));
+  await post({ jsonrpc: "2.0", method: "notifications/initialized" }, "good");
+  assert.match(logs.at(-1), / ms, 0 bytes \(client-1\)$/);
+});

@@ -75,7 +75,8 @@ export function createWebHandler({ server, verifyToken, resource, authServer, sc
     const answer = await server.handle(message);
     const tool = message?.method === "tools/call" ? ` ${String(message.params?.name ?? "?").slice(0, 60)}` : "";
     const result = answer?.error ? ` error ${answer.error.code}` : answer?.result?.isError ? ` tool-error (${answer.reason ?? "?"})` : " ok";
-    log(`${String(message?.method).slice(0, 60)}${tool}${result} in ${Date.now() - began} ms (${client})`);
+    const size = answer === null ? 0 : Buffer.byteLength(JSON.stringify(answer));
+    log(`${String(message?.method).slice(0, 60)}${tool}${result} in ${Date.now() - began} ms, ${size} bytes (${client})`);
     return answer === null ? json(null, 202) : json(answer);
   };
 }
