@@ -407,6 +407,9 @@ ${levelOption("merge", "<strong>merge</strong> — full access: read, write, mer
       codes.delete(key);
       const challenge = crypto.createHash("sha256").update(String(params.code_verifier ?? "")).digest("base64url");
       if (!row || row.exp < now() || row.client !== who.id || row.redirectUri !== params.redirect_uri || !sameText(challenge, row.challenge)) return invalid;
+      if (who.client.secret) {
+        for (const [k, v] of Object.entries(store.used)) if (v.client === who.id) delete store.used[k];
+      }
       log(`gave a token to the client ${who.id}`);
       return { code: 200, reply: issue(who.id) };
     }
@@ -414,11 +417,14 @@ ${levelOption("merge", "<strong>merge</strong> — full access: read, write, mer
       if (typeof params.refresh_token !== "string") return invalid;
       const key = hash(params.refresh_token);
       // Public-client reuse revokes that client's tokens. A confidential
-      // client can recover a still-valid token used before this upgrade,
-      // because it has also proved its client secret on this request.
+      // client that has proved its secret gets a token used before this
+      // upgrade back, but only while a successor of it is still live: no live
+      // successor means the server revoked the client, and that stands.
       if (has(store.used, key) && store.used[key].client === who.id) {
         if (!Number.isFinite(store.used[key].exp) || store.used[key].exp <= now()) return invalid;
         if (who.client.secret) {
+          const { exp } = store.used[key];
+          if (!Object.values(store.refresh).some((r) => r.client === who.id && r.exp >= exp)) return invalid;
           delete store.used[key];
           return { code: 200, reply: issue(who.id, params.refresh_token) };
         }

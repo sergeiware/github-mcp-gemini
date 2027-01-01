@@ -205,6 +205,7 @@ test("a confidential client can recover an unexpired pre-upgrade used refresh to
   const key = crypto.createHash("sha256").update(initial.refresh_token).digest("hex");
   state.used[key] = state.refresh[key];
   delete state.refresh[key];
+  state.refresh[crypto.createHash("sha256").update("the successor whose response was lost").digest("hex")] = { ...state.used[key] };
   fs.writeFileSync(s.file, JSON.stringify(state));
   assert.equal((await s.refresh({ ...client, client_secret: "bad" }, initial.refresh_token)).status, 401);
   const recovered = await s.refresh(client, initial.refresh_token);
@@ -212,6 +213,33 @@ test("a confidential client can recover an unexpired pre-upgrade used refresh to
   assert.equal((await recovered.json()).refresh_token, initial.refresh_token);
   assert.equal((await s.call(initial.access_token)).status, 200);
   assert.equal((await s.refresh(client, initial.refresh_token)).status, 200);
+});
+
+test("a confidential client cannot recover a used refresh token the server has revoked", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const state = JSON.parse(fs.readFileSync(s.file, "utf8"));
+  const key = crypto.createHash("sha256").update(initial.refresh_token).digest("hex");
+  // What the old server left after it rejected a replay: the used row, and no live token.
+  state.used[key] = state.refresh[key];
+  state.refresh = {};
+  state.access = {};
+  fs.writeFileSync(s.file, JSON.stringify(state));
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 400);
+});
+
+test("signing in again forgets a confidential client's used refresh tokens", async (t) => {
+  const s = await isolated(t);
+  const client = await (await s.register({})).json();
+  const initial = await (await s.trade(client, await s.approve(client))).json();
+  const state = JSON.parse(fs.readFileSync(s.file, "utf8"));
+  const key = crypto.createHash("sha256").update(initial.refresh_token).digest("hex");
+  state.used[key] = state.refresh[key];
+  state.refresh = {};
+  fs.writeFileSync(s.file, JSON.stringify(state));
+  await (await s.trade(client, await s.approve(client))).json();
+  assert.equal((await s.refresh(client, initial.refresh_token)).status, 400);
 });
 
 test("a confidential client cannot recover an expired used refresh token", async (t) => {
