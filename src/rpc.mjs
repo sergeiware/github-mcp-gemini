@@ -74,8 +74,8 @@ export function createServer({ tools, instructions, serverInfo, timeoutMs = TOOL
     const method = message.method;
     const params = message.params ?? {};
     const asked = params._meta?.[VERSION_META];
-    const modern = asked !== undefined || method === "server/discover";
-    if (asked !== undefined && asked !== MODERN) {
+    const modern = asked === MODERN || (asked === undefined && method === "server/discover");
+    if (asked !== undefined && asked !== MODERN && !LEGACY.includes(asked)) {
       return fail(-32022, "Unsupported protocol version", { supported: [MODERN, ...LEGACY], requested: asked });
     }
     const done = (result, extra = {}) => ({
