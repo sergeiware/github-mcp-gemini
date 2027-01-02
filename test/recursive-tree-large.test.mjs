@@ -46,6 +46,7 @@ test("cached checkout lists literal paths and bounds its results", async (t) => 
   assert.equal(listed.entries.length, 1);
   assert.ok(listed.entries[0].path.startsWith("src/"));
   assert.equal(listed.truncated, true);
+  assert.equal(listed.total, 2);
   await assert.rejects(() => checkouts.listTree({ owner: "example", repo: "project", ref, prefix: "missing" }), /No directory/);
   await assert.rejects(() => checkouts.listTree({ owner: "example", repo: "project", ref, prefix: "src/a.txt" }), /is a file/);
 });
@@ -73,6 +74,7 @@ test("a tree of more than 50000 entries is listed to the bound and says it was c
   const root = await checkouts.listTree(at);
   assert.equal(root.entries.length, 2000);
   assert.equal(root.truncated, true);
+  assert.equal(root.total, 52_029);
   const exact = await checkouts.listTree({ ...at, prefix: "a/b/c/d25" });
   assert.equal(exact.entries.length, 2000);
   assert.equal(exact.truncated, false);
@@ -86,4 +88,14 @@ test("fetches of different refs into one cached repository all succeed", async (
   const search = checkouts.grep({ ...repo, ref: "main", pattern: "x", max: 1, waitMs: 25_000, timeMs: 20_000 });
   for (const listed of await Promise.all(trees)) assert.equal(listed.entries.length, 1);
   assert.equal((await search).hits.length, 1);
+});
+
+test("a cut listing says how many entries there are", async () => {
+  const gh = { get: async () => ({ size: 50_001, default_branch: "main" }) };
+  const entries = Array.from({ length: 2000 }, (_, i) => ({ path: `f${i}`, type: "blob", size: 1 }));
+  const checkouts = { listTree: async () => ({ entries, truncated: true, total: 5000 }) };
+  const tools = readTools({ gh, checkouts, target: async () => ({ base: "/repos/example/project", owner: "example", repo: "project" }), resolve: async () => ({ tree: "root", sha: "a".repeat(40), ref: "main" }) });
+  const result = await tools.find((tool) => tool.name === "get_tree").run({ owner: "example", repo: "project", recursive: true }, {});
+  assert.match(result, /^5000 entries under the root/);
+  assert.match(result, /Only the first 2000 of 5000 are shown/);
 });
