@@ -116,7 +116,7 @@ export function createCheckouts({ dataDir, cloneUrl = "https://github.com", toke
       const child = spawn("git", args, { stdio: ["ignore", "pipe", "ignore"], signal });
       const entries = [];
       let rest = Buffer.alloc(0);
-      let truncated = false;
+      let total = 0;
       let timedOut = false;
       const deadline = setTimeout(() => { timedOut = true; child.kill(); }, timeMs);
       child.stdout.on("data", (chunk) => {
@@ -128,7 +128,8 @@ export function createCheckouts({ dataDir, cloneUrl = "https://github.com", toke
           const m = /^\d+\s+(\w+)\s+[0-9a-f]+\s+(-|\d+)\t([\s\S]*)$/.exec(row);
           // -t also emits the parents of a nested path; they are not part of its listing.
           if (!m || (prefix && !m[3].startsWith(`${prefix}/`))) continue;
-          if (entries.length >= max) { truncated = true; child.kill(); return; }
+          total++;
+          if (entries.length >= max) continue;
           entries.push({ type: m[1], size: m[2] === "-" ? null : Number(m[2]), path: m[3] });
         }
       });
@@ -136,9 +137,12 @@ export function createCheckouts({ dataDir, cloneUrl = "https://github.com", toke
       child.on("close", (code) => {
         clearTimeout(deadline);
         if (signal?.aborted) return reject(signal.reason);
+        const truncated = total > entries.length;
+        // A count cut off by the time limit is not a total, but the listed part is still whole.
+        if (timedOut && truncated) return resolve({ entries, truncated, total: null });
         if (timedOut) return reject(new ToolError("Listing the repository took too long. Ask for a narrower path."));
-        if (code !== 0 && !truncated) return reject(new ToolError("The repository tree could not be listed."));
-        resolve({ entries, truncated });
+        if (code !== 0) return reject(new ToolError("The repository tree could not be listed."));
+        resolve({ entries, truncated, total });
       });
     });
   }

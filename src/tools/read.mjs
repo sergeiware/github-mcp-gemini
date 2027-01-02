@@ -182,6 +182,7 @@ export function readTools(ctx) {
       let tree;
       let entries;
       let localTree = false;
+      let total;
       const listAt = async () => {
         if (!recursive) {
           let sha = at.tree;
@@ -200,6 +201,7 @@ export function readTools(ctx) {
             const local = await checkouts.listTree({ owner, repo, ref: at.sha, prefix: dir, max: MAX_TREE_ENTRIES, signal });
             tree = { tree: local.entries, truncated: local.truncated };
             localTree = true;
+            total = local.total;
           } else {
             tree = await gh.get(`${base}/git/trees/${seg(at.tree)}`, { query: { recursive: 1 }, signal });
           }
@@ -222,10 +224,12 @@ export function readTools(ctx) {
         await listAt();
       }
       const lines = entries.slice(0, MAX_TREE_ENTRIES).map((e) => (e.type === "tree" ? `${e.path}/` : e.type === "commit" ? `${e.path}  (submodule)` : `${e.path}  ${e.size ?? 0} B`));
-      const head = `${entries.length} entries under ${dir || "the root"} at ${at.ref} (${at.sha.slice(0, 7)}):`;
+      const known = localTree ? total : tree.truncated ? null : entries.length;
+      const count = known ?? `At least ${entries.length}`;
+      const head = `${count} entries under ${dir || "the root"} at ${at.ref} (${at.sha.slice(0, 7)}):`;
       const notes = [];
-      if (entries.length > MAX_TREE_ENTRIES) notes.push(`Only the first ${MAX_TREE_ENTRIES} are shown. Ask for a deeper path.`);
-      if (tree.truncated) notes.push(localTree ? `Only the first ${MAX_TREE_ENTRIES} are shown. Ask for a deeper path.` : "GitHub cut the list because the repository is very large. Ask for a deeper path, with recursive false.");
+      if (entries.length > MAX_TREE_ENTRIES || (localTree && tree.truncated)) notes.push(`Only the first ${MAX_TREE_ENTRIES}${known ? ` of ${known}` : ""} are shown. Ask for a deeper path.`);
+      if (!localTree && tree.truncated) notes.push("GitHub cut the list because the repository is very large. Ask for a deeper path, with recursive false.");
       return [head, ...lines, ...notes].join("\n");
     },
   });
