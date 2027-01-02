@@ -210,3 +210,22 @@ test("grep_repo searches a large repository through a cached copy, not the tarba
   assert.match(await call({ pattern: "x", ref: "no-such-branch" }), /could not be downloaded/);
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test("get_tree re-reads the branch tip when a folder pushed a moment ago is missing", async () => {
+  const tip = "c".repeat(40);
+  const gh = fakeGitHub({
+    ...routes,
+    [`GET ${R}/git/ref/heads/main`]: { body: { object: { sha: tip } } },
+    [`GET ${R}/commits/${tip}`]: { body: { sha: tip, commit: { tree: { sha: "new-tree" } } } },
+    [`GET ${R}/git/trees/new-tree`]: { body: { truncated: false, tree: [{ path: "fresh", type: "tree", sha: "fresh-tree" }] } },
+    [`GET ${R}/git/trees/fresh-tree`]: { body: { truncated: false, tree: [{ path: "note.md", type: "blob", size: 1 }] } },
+  });
+  const { server } = createApp({ config: config(), fetch: gh.fetch });
+  const call = async (args) => (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_tree", arguments: args } })).result;
+
+  const result = await call({ owner: "alice", repo: "app", path: "fresh" });
+  assert.ok(!result.isError, result.content[0].text);
+  assert.match(result.content[0].text, /fresh\/note\.md/);
+  const gone = await call({ owner: "alice", repo: "app", path: "nowhere" });
+  assert.match(gone.content[0].text, /No directory nowhere at main \(commit c{12}\)/);
+});
