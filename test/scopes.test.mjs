@@ -361,6 +361,7 @@ test("every tool declares an explicit scope level in the exhaustive inventory", 
     get_pull_request: "read",
     create_or_update_pull_request: "write",
     merge_pull_request: "merge",
+    ship_pull_request: "write",
     list_issues: "read",
     get_issue: "read",
     create_or_update_issue: "write",
@@ -394,4 +395,57 @@ test("every tool declares an explicit scope level in the exhaustive inventory", 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("ship_pull_request allows commit and PR under write scope and refuses merge_method without merge scope", async () => {
+  const { createApp } = await import("../src/app.mjs");
+  const { fakeGitHub, config } = await import("./fake-github.mjs");
+  const R = "/repos/octo/demo";
+  const TIP = "a".repeat(40);
+  const TREE = "t".repeat(40);
+  const COMMIT = "c".repeat(40);
+  const gh = fakeGitHub({
+    [`GET ${R}`]: { body: { full_name: "octo/demo", default_branch: "main" } },
+    [`GET ${R}/git/ref/heads/feature/x`]: { body: { object: { sha: TIP } } },
+    [`GET ${R}/git/commits/${TIP}`]: { body: { sha: TIP, tree: { sha: TREE } } },
+    [`GET ${R}/git/trees/${TREE}`]: { body: { truncated: false, tree: [{ path: "a.txt", type: "blob", mode: "100644" }] } },
+    [`POST ${R}/git/trees`]: { status: 201, body: { sha: "n".repeat(40) } },
+    [`POST ${R}/git/commits`]: { status: 201, body: { sha: COMMIT, html_url: `https://github.com/octo/demo/commit/${COMMIT}` } },
+    [`PATCH ${R}/git/refs/heads/feature/x`]: { body: { object: { sha: COMMIT } } },
+    [`GET ${R}/pulls`]: { body: [] },
+    [`POST ${R}/pulls`]: { status: 201, body: { number: 7, draft: false, html_url: "https://github.com/octo/demo/pull/7" } },
+  });
+  const { server } = createApp({ config: config(), fetch: gh.fetch });
+
+  const baseArgs = {
+    owner: "octo",
+    repo: "demo",
+    branch: "feature/x",
+    message: "feat: test",
+    files: [{ path: "a.txt", content: "hello\n" }],
+    title: "Test PR",
+  };
+
+  const readRes = await server.handle(
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ship_pull_request", arguments: baseArgs } },
+    { scope: "read" },
+  );
+  assert.equal(readRes.result.isError, true);
+  assert.match(readRes.result.content[0].text, /"read" scope/);
+  assert.equal(gh.calls.length, 0);
+
+  const writeMergeRes = await server.handle(
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ship_pull_request", arguments: { ...baseArgs, merge_method: "squash" } } },
+    { scope: "write" },
+  );
+  assert.equal(writeMergeRes.result.isError, true);
+  assert.match(writeMergeRes.result.content[0].text, /"merge"/);
+  assert.equal(gh.calls.length, 0);
+
+  const writeOpenRes = await server.handle(
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ship_pull_request", arguments: baseArgs } },
+    { scope: "write" },
+  );
+  assert.equal(writeOpenRes.result.isError, false, writeOpenRes.result.content[0].text);
+  assert.match(writeOpenRes.result.content[0].text, /Opened pull request #7/);
 });
