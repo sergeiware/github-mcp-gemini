@@ -14,11 +14,26 @@ const GREP_BUDGET_MS = 20_000;
 const GREP_LARGE_REPO_KB = 50_000;
 const GREP_FETCH_WAIT_MS = 25_000;
 
+class MissingDirectory extends ToolError {
+  constructor(dir, at) {
+    super(`No directory ${dir} at ${at.ref} (commit ${at.sha.slice(0, 12)}).`);
+  }
+}
+
 export function readTools(ctx) {
   const { gh, policy, appAuth, target, resolve, checkouts } = ctx;
 
   // GitHub shows a search only what one token can see, so a search with no owner
   // asks every installation. One that cannot answer does not hide the others.
+  // The commit a branch points at according to the ref itself; null when the name is no branch.
+  async function branchTip(base, name, signal) {
+    try {
+      return (await gh.get(`${base}/git/ref/heads/${filePath(name)}`, { signal })).object.sha;
+    } catch {
+      return null;
+    }
+  }
+
   async function search(path, owner, { signal, ...opts }) {
     const from = owner ? (await gh.authsFor(owner, signal)).slice(0, 1) : gh.installations;
     const done = await Promise.allSettled(from.map((installation) => gh.get(path, { ...opts, installation, signal })));
@@ -162,37 +177,49 @@ export function readTools(ctx) {
       const ref = str(args, "ref", { max: 250 });
       const dir = (str(args, "path", { max: 1000 }) ?? "").replace(/^\/+|\/+$/g, "");
       const recursive = bool(args, "recursive");
-      const at = await resolve(base, ref, signal);
+      let at = await resolve(base, ref, signal);
       const prefix = dir ? `${dir}/` : "";
       let tree;
       let entries;
       let localTree = false;
-      if (!recursive) {
-        let sha = at.tree;
-        for (const part of dir ? dir.split("/") : []) {
+      const listAt = async () => {
+        if (!recursive) {
+          let sha = at.tree;
+          for (const part of dir ? dir.split("/") : []) {
+            tree = await gh.get(`${base}/git/trees/${seg(sha)}`, { signal });
+            const child = tree.tree.find((entry) => entry.path === part);
+            if (child?.type === "blob") throw new ToolError(`${dir} is a file, not a directory. Read it with read_files.`);
+            if (!child || child.type !== "tree") throw new MissingDirectory(dir, at);
+            sha = child.sha;
+          }
           tree = await gh.get(`${base}/git/trees/${seg(sha)}`, { signal });
-          const child = tree.tree.find((entry) => entry.path === part);
-          if (child?.type === "blob") throw new ToolError(`${dir} is a file, not a directory. Read it with read_files.`);
-          if (!child || child.type !== "tree") throw new ToolError(`No directory ${dir} at ${at.ref}.`);
-          sha = child.sha;
-        }
-        tree = await gh.get(`${base}/git/trees/${seg(sha)}`, { signal });
-        entries = tree.tree.map((entry) => ({ ...entry, path: prefix + entry.path }));
-      } else {
-        const info = await gh.get(base, { signal });
-        if (info.size > GREP_LARGE_REPO_KB) {
-          const local = await checkouts.listTree({ owner, repo, ref: at.sha, prefix: dir, max: MAX_TREE_ENTRIES, signal });
-          tree = { tree: local.entries, truncated: local.truncated };
-          localTree = true;
+          entries = tree.tree.map((entry) => ({ ...entry, path: prefix + entry.path }));
         } else {
-          tree = await gh.get(`${base}/git/trees/${seg(at.tree)}`, { query: { recursive: 1 }, signal });
+          const info = await gh.get(base, { signal });
+          if (info.size > GREP_LARGE_REPO_KB) {
+            const local = await checkouts.listTree({ owner, repo, ref: at.sha, prefix: dir, max: MAX_TREE_ENTRIES, signal });
+            tree = { tree: local.entries, truncated: local.truncated };
+            localTree = true;
+          } else {
+            tree = await gh.get(`${base}/git/trees/${seg(at.tree)}`, { query: { recursive: 1 }, signal });
+          }
+          entries = tree.tree.filter((e) => e.path.startsWith(prefix) && e.path !== dir);
+          if (dir && entries.length === 0) {
+            const self = tree.tree.find((e) => e.path === dir);
+            if (self?.type === "blob") throw new ToolError(`${dir} is a file, not a directory. Read it with read_files.`);
+            throw new MissingDirectory(dir, at);
+          }
         }
-        entries = tree.tree.filter((e) => e.path.startsWith(prefix) && e.path !== dir);
-        if (dir && entries.length === 0) {
-          const self = tree.tree.find((e) => e.path === dir);
-          if (self?.type === "blob") throw new ToolError(`${dir} is a file, not a directory. Read it with read_files.`);
-          throw new ToolError(`No directory ${dir} at ${at.ref}.`);
-        }
+      };
+      try {
+        await listAt();
+      } catch (error) {
+        // A branch lookup can answer with the tip from before a push, so ask the ref itself once.
+        if (!(error instanceof MissingDirectory)) throw error;
+        const tip = await branchTip(base, at.ref, signal);
+        if (!tip || tip === at.sha) throw error;
+        at = { ...(await resolve(base, tip, signal)), ref: at.ref };
+        await listAt();
       }
       const lines = entries.slice(0, MAX_TREE_ENTRIES).map((e) => (e.type === "tree" ? `${e.path}/` : e.type === "commit" ? `${e.path}  (submodule)` : `${e.path}  ${e.size ?? 0} B`));
       const head = `${entries.length} entries under ${dir || "the root"} at ${at.ref} (${at.sha.slice(0, 7)}):`;
