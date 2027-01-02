@@ -18,10 +18,40 @@ const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint
 const ACT = "To change the repository, always call this tool, and never say that a change is done before the tool confirms it.";
 const NEXT = "Then open a pull request with create_or_update_pull_request, and merge it with merge_pull_request.";
 const BRANCH = "Feature branch to commit to, such as fix/login-error. Not the default branch: changes reach it through a pull request.";
-const MAX_FILES = 100;
+export const MAX_FILES = 100;
 const MAX_PATCHES = 100;
-const MAX_CONTENT = 10 * 1024 * 1024;
+export const MAX_CONTENT = 10 * 1024 * 1024;
 const SHA = /^[0-9a-f]{40}$/i;
+
+export const FILES_SCHEMA = {
+  type: "array",
+  description: `The files of the commit, at most ${MAX_FILES}.`,
+  items: {
+    type: "object",
+    properties: {
+      path: { type: "string", description: 'Path of the file, such as "src/app.ts".' },
+      content: { type: "string", description: "The complete new content of the file. Not needed for a delete." },
+      delete: { type: "boolean", description: "true: delete this file." },
+      base64: { type: "boolean", description: "true: content is base64, for a binary file." },
+    },
+    required: ["path"],
+  },
+};
+
+export const PATCHES_SCHEMA = {
+  type: "array",
+  description: `Targeted edits to apply in order, at most ${MAX_PATCHES}.`,
+  items: {
+    type: "object",
+    properties: {
+      path: { type: "string", description: 'Path of the existing file, such as "src/app.ts".' },
+      find: { type: "string", description: "Exact existing text to replace." },
+      replace: { type: "string", description: "Replacement text." },
+      replace_all: { type: "boolean", description: "true: replace every occurrence of find in this file. Default false (requires unique match)." },
+    },
+    required: ["path", "find", "replace"],
+  },
+};
 
 const CREATE_COMMIT_MUTATION = `
 mutation CreateCommitOnBranch($input: CreateCommitOnBranchInput!) {
@@ -54,8 +84,8 @@ function splitMessage(message) {
   return body ? { headline: headline || message.slice(0, 72), body } : { headline: headline || message };
 }
 
-export function gitTools(ctx) {
-  const { gh, policy, verifyCommits, protectDefaultBranch, allowForcePush, target, resolve } = ctx;
+export function createGitHelpers(ctx) {
+  const { gh, policy, verifyCommits, protectDefaultBranch, resolve } = ctx;
   const refPath = (base, branch) => `${base}/git/refs/heads/${filePath(branch)}`;
 
   // The SHA at the tip of a branch, or null when there is no such branch.
@@ -110,23 +140,37 @@ export function gitTools(ctx) {
     if (!commit?.oid) throw new ToolError("GitHub did not return a commit SHA from createCommitOnBranch.");
     const n = (k, w) => `${k} ${w}${k === 1 ? "" : "s"}`;
     const verified = commit.signature?.isValid ? " (verified)" : "";
-    return `Committed ${commit.oid.slice(0, 7)}${verified} to ${branch}: ${n(additions.length, "file")} written, ${deletions.length} deleted.${note}\n${commit.url ?? `https://github.com/${owner}/${repo}/commit/${commit.oid}`}`;
+    const url = commit.url ?? `https://github.com/${owner}/${repo}/commit/${commit.oid}`;
+    return {
+      sha: commit.oid,
+      url,
+      noChange: false,
+      text: `Committed ${commit.oid.slice(0, 7)}${verified} to ${branch}: ${n(additions.length, "file")} written, ${deletions.length} deleted.${note}\n${url}`,
+    };
   }
 
   async function writeCommit({ base, owner, repo, branch, message, files, createFrom, expected, signal }) {
+    const work = [...files];
     let tip = await head(base, branch, signal);
     let note = "";
     if (tip?.empty) {
-      const first = files.find((f) => !f.delete);
+      const first = work.find((f) => !f.delete);
       if (!first) throw new ToolError("The repository is empty: there is nothing to delete.");
       const r = await gh.request("PUT", `${base}/contents/${filePath(first.path)}`, {
         body: { message, content: first.base64 ? first.content : Buffer.from(first.content, "utf8").toString("base64"), branch },
         signal,
       });
       tip = r.data.commit.sha;
-      files.splice(files.indexOf(first), 1);
+      work.splice(work.indexOf(first), 1);
       note = ` The repository was empty: ${first.path} went in a first commit (${tip.slice(0, 7)}).`;
-      if (files.length === 0) return `Committed ${tip.slice(0, 7)} to ${branch}: 1 file.${note}\n${r.data.commit.html_url}`;
+      if (work.length === 0) {
+        return {
+          sha: tip,
+          url: r.data.commit.html_url,
+          noChange: false,
+          text: `Committed ${tip.slice(0, 7)} to ${branch}: 1 file.${note}\n${r.data.commit.html_url}`,
+        };
+      }
     } else if (!tip) {
       const start = await resolve(base, createFrom, signal);
       await gh.request("POST", `${base}/git/refs`, { body: { ref: `refs/heads/${branch}`, sha: start.sha }, signal });
@@ -137,17 +181,17 @@ export function gitTools(ctx) {
     }
 
     if (verifyCommits) {
-      return commitWithGraphql({ owner, repo, branch, message, files, tip, note, signal });
+      return commitWithGraphql({ owner, repo, branch, message, files: work, tip, note, signal });
     }
 
     const parent = await gh.get(`${base}/git/commits/${seg(tip)}`, { signal });
     const current = await gh.get(`${base}/git/trees/${seg(parent.tree.sha)}`, { query: { recursive: 1 }, signal });
     const modes = new Map(current.tree.filter((e) => e.type === "blob").map((e) => [e.path, e.mode]));
-    for (const f of files) {
+    for (const f of work) {
       if (f.delete && !current.truncated && !modes.has(f.path)) throw new ToolError(`Cannot delete ${f.path}: there is no such file on ${branch}. Nothing was written.`);
     }
     const entries = await Promise.all(
-      files.map(async (f) => {
+      work.map(async (f) => {
         const mode = modes.get(f.path) ?? "100644";
         if (f.delete) return { path: f.path, mode, type: "blob", sha: null };
         if (f.base64) {
@@ -158,7 +202,14 @@ export function gitTools(ctx) {
       }),
     );
     const tree = (await gh.request("POST", `${base}/git/trees`, { body: { base_tree: parent.tree.sha, tree: entries }, signal })).data;
-    if (tree.sha === parent.tree.sha) return `No change: the files on ${branch} already have this content. Nothing was written.${note}`;
+    if (tree.sha === parent.tree.sha) {
+      return {
+        sha: tip,
+        url: null,
+        noChange: true,
+        text: `No change: the files on ${branch} already have this content. Nothing was written.${note}`,
+      };
+    }
     const commit = (await gh.request("POST", `${base}/git/commits`, { body: { message, tree: tree.sha, parents: [tip] }, signal })).data;
     try {
       await gh.request("PATCH", refPath(base, branch), { body: { sha: commit.sha, force: false }, signal });
@@ -166,11 +217,73 @@ export function gitTools(ctx) {
       if (e.status === 422) throw new ToolError(`The branch ${branch} moved while the commit was made. Nothing was written to the branch. Read the files again, then commit.`);
       throw e;
     }
-    const changed = files.filter((f) => !f.delete).length;
-    const deleted = files.length - changed;
+    const changed = work.filter((f) => !f.delete).length;
+    const deleted = work.length - changed;
     const n = (k, w) => `${k} ${w}${k === 1 ? "" : "s"}`;
-    return `Committed ${commit.sha.slice(0, 7)} to ${branch}: ${n(changed, "file")} written, ${deleted} deleted.${note}\n${commit.html_url ?? `https://github.com/${owner}/${repo}/commit/${commit.sha}`}`;
+    const url = commit.html_url ?? `https://github.com/${owner}/${repo}/commit/${commit.sha}`;
+    return {
+      sha: commit.sha,
+      url,
+      noChange: false,
+      text: `Committed ${commit.sha.slice(0, 7)} to ${branch}: ${n(changed, "file")} written, ${deleted} deleted.${note}\n${url}`,
+    };
   }
+
+  async function resolvePatches({ base, branch, patches, createFrom, expected, signal }) {
+    const tip = await head(base, branch, signal);
+    if (tip?.empty) throw new ToolError("The repository is empty: there are no existing files to patch.");
+    let sourceRef = tip;
+    if (!sourceRef) {
+      const start = await resolve(base, createFrom, signal);
+      sourceRef = start.sha;
+    } else if (expected && expected.toLowerCase() !== tip.toLowerCase() && !tip.toLowerCase().startsWith(expected.toLowerCase())) {
+      throw new ToolError(`The branch ${branch} is at ${tip.slice(0, 7)}, not at ${expected}. Nothing was written. Read the files again, then patch.`);
+    }
+
+    const byPath = new Map();
+    for (const p of patches) {
+      if (!byPath.has(p.path)) byPath.set(p.path, []);
+      byPath.get(p.path).push(p);
+    }
+
+    const files = [];
+    let totalSize = 0;
+    for (const [p, filePatches] of byPath.entries()) {
+      const raw = await gh.get(`${base}/contents/${filePath(p)}`, { query: { ref: sourceRef }, signal });
+      if (Array.isArray(raw) || raw?.type !== "file") {
+        throw new ToolError(`Cannot patch ${p}: it is not a regular file. Nothing was written.`);
+      }
+      if (raw.encoding !== "base64" || typeof raw.content !== "string") {
+        throw new ToolError(`Cannot patch ${p}: file content is unavailable or too large for contents API. Nothing was written.`);
+      }
+      const buf = Buffer.from(raw.content, "base64");
+      if (buf.includes(0)) throw new ToolError(`Cannot patch ${p}: it appears to be a binary file. Nothing was written.`);
+      let text = buf.toString("utf8");
+      for (const h of filePatches) {
+        const parts = text.split(h.find);
+        const count = parts.length - 1;
+        if (count === 0) {
+          throw new ToolError(`Patch failed on ${p}: target text not found. Nothing was written.`);
+        }
+        if (count > 1 && !h.replaceAll) {
+          throw new ToolError(`Patch failed on ${p}: target text matched ${count} times. Include more surrounding context or set replace_all: true. Nothing was written.`);
+        }
+        text = h.replaceAll ? parts.join(h.replace) : text.replace(h.find, () => h.replace);
+      }
+      totalSize += text.length;
+      if (totalSize > MAX_CONTENT) throw new ToolError(`Patched files exceed ${MAX_CONTENT / 1024 / 1024} MB. Nothing was written.`);
+      files.push({ path: p, content: text, delete: false, base64: false });
+    }
+
+    return { files, expected: expected || tip || undefined };
+  }
+
+  return { refPath, head, guard, guardWriteBranch, writeCommit, resolvePatches };
+}
+
+export function gitTools(ctx) {
+  const { gh, allowForcePush, target, resolve } = ctx;
+  const { refPath, head, guard, guardWriteBranch, writeCommit, resolvePatches } = createGitHelpers(ctx);
 
   const tools = [];
 
@@ -272,20 +385,7 @@ export function gitTools(ctx) {
         repo: REPO,
         branch: { type: "string", description: BRANCH },
         message: { type: "string", description: "Commit message." },
-        files: {
-          type: "array",
-          description: `The files of the commit, at most ${MAX_FILES}.`,
-          items: {
-            type: "object",
-            properties: {
-              path: { type: "string", description: 'Path of the file, such as "src/app.ts".' },
-              content: { type: "string", description: "The complete new content of the file. Not needed for a delete." },
-              delete: { type: "boolean", description: "true: delete this file." },
-              base64: { type: "boolean", description: "true: content is base64, for a binary file." },
-            },
-            required: ["path"],
-          },
-        },
+        files: FILES_SCHEMA,
         create_from: { type: "string", description: "If the branch does not exist: the branch, tag or SHA to create it from. Empty: the default branch." },
         expected_head_sha: { type: "string", description: "Optional. The SHA that you expect at the tip of the branch. If the branch is somewhere else, nothing is written." },
       },
@@ -301,7 +401,7 @@ export function gitTools(ctx) {
       const createFrom = str(args, "create_from", { max: 250 });
       const files = parseFiles(args.files);
       await guardWriteBranch(base, branch, "a direct commit", signal, scope);
-      return writeCommit({ base, owner, repo, branch, message, files, createFrom, expected, signal });
+      return (await writeCommit({ base, owner, repo, branch, message, files, createFrom, expected, signal })).text;
     },
   });
 
@@ -319,20 +419,7 @@ export function gitTools(ctx) {
         repo: REPO,
         branch: { type: "string", description: BRANCH },
         message: { type: "string", description: "Commit message." },
-        patches: {
-          type: "array",
-          description: `Targeted edits to apply in order, at most ${MAX_PATCHES}.`,
-          items: {
-            type: "object",
-            properties: {
-              path: { type: "string", description: 'Path of the existing file, such as "src/app.ts".' },
-              find: { type: "string", description: "Exact existing text to replace." },
-              replace: { type: "string", description: "Replacement text." },
-              replace_all: { type: "boolean", description: "true: replace every occurrence of find in this file. Default false (requires unique match)." },
-            },
-            required: ["path", "find", "replace"],
-          },
-        },
+        patches: PATCHES_SCHEMA,
         create_from: { type: "string", description: "If the branch does not exist: the branch, tag or SHA to create it from. Empty: the default branch." },
         expected_head_sha: { type: "string", description: "Optional. The SHA that you expect at the tip of the branch. If the branch is somewhere else, nothing is written." },
       },
@@ -348,53 +435,8 @@ export function gitTools(ctx) {
       const createFrom = str(args, "create_from", { max: 250 });
       const patches = parsePatches(args.patches);
       await guardWriteBranch(base, branch, "a direct patch", signal, scope);
-
-      let tip = await head(base, branch, signal);
-      if (tip?.empty) throw new ToolError("The repository is empty: there are no existing files to patch.");
-      let sourceRef = tip;
-      if (!sourceRef) {
-        const start = await resolve(base, createFrom, signal);
-        sourceRef = start.sha;
-      } else if (expected && expected.toLowerCase() !== tip.toLowerCase() && !tip.toLowerCase().startsWith(expected.toLowerCase())) {
-        throw new ToolError(`The branch ${branch} is at ${tip.slice(0, 7)}, not at ${expected}. Nothing was written. Read the files again, then patch.`);
-      }
-
-      const byPath = new Map();
-      for (const p of patches) {
-        if (!byPath.has(p.path)) byPath.set(p.path, []);
-        byPath.get(p.path).push(p);
-      }
-
-      const files = [];
-      let totalSize = 0;
-      for (const [p, filePatches] of byPath.entries()) {
-        const raw = await gh.get(`${base}/contents/${filePath(p)}`, { query: { ref: sourceRef }, signal });
-        if (Array.isArray(raw) || raw?.type !== "file") {
-          throw new ToolError(`Cannot patch ${p}: it is not a regular file. Nothing was written.`);
-        }
-        if (raw.encoding !== "base64" || typeof raw.content !== "string") {
-          throw new ToolError(`Cannot patch ${p}: file content is unavailable or too large for contents API. Nothing was written.`);
-        }
-        const buf = Buffer.from(raw.content, "base64");
-        if (buf.includes(0)) throw new ToolError(`Cannot patch ${p}: it appears to be a binary file. Nothing was written.`);
-        let text = buf.toString("utf8");
-        for (const h of filePatches) {
-          const parts = text.split(h.find);
-          const count = parts.length - 1;
-          if (count === 0) {
-            throw new ToolError(`Patch failed on ${p}: target text not found. Nothing was written.`);
-          }
-          if (count > 1 && !h.replaceAll) {
-            throw new ToolError(`Patch failed on ${p}: target text matched ${count} times. Include more surrounding context or set replace_all: true. Nothing was written.`);
-          }
-          text = h.replaceAll ? parts.join(h.replace) : text.replace(h.find, () => h.replace);
-        }
-        totalSize += text.length;
-        if (totalSize > MAX_CONTENT) throw new ToolError(`Patched files exceed ${MAX_CONTENT / 1024 / 1024} MB. Nothing was written.`);
-        files.push({ path: p, content: text, delete: false, base64: false });
-      }
-
-      return writeCommit({ base, owner, repo, branch, message, files, createFrom, expected: expected || tip || undefined, signal });
+      const resolved = await resolvePatches({ base, branch, patches, createFrom, expected, signal });
+      return (await writeCommit({ base, owner, repo, branch, message, files: resolved.files, createFrom, expected: resolved.expected, signal })).text;
     },
   });
 
@@ -468,7 +510,7 @@ function validPath(raw, label) {
   return path;
 }
 
-function parseFiles(value) {
+export function parseFiles(value) {
   if (!Array.isArray(value) || value.length === 0) throw new ToolError('"files" is a list of { path, content } objects, with one file or more');
   if (value.length > MAX_FILES) throw new ToolError(`"files" takes at most ${MAX_FILES} files in one commit`);
   const seen = new Set();
@@ -488,7 +530,7 @@ function parseFiles(value) {
   });
 }
 
-function parsePatches(value) {
+export function parsePatches(value) {
   if (!Array.isArray(value) || value.length === 0) throw new ToolError('"patches" is a list of { path, find, replace } objects, with one patch or more');
   if (value.length > MAX_PATCHES) throw new ToolError(`"patches" takes at most ${MAX_PATCHES} patches in one commit`);
   return value.map((p, i) => {

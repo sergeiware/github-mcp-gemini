@@ -7,7 +7,7 @@
 import { ToolError } from "../rpc.mjs";
 import { ALWAYS, OWNER, REPO, PER_PAGE, str, int, bool, list, oneOf, day } from "./common.mjs";
 import { formatFiles } from "./diff.mjs";
-import { branchName } from "./git.mjs";
+import { branchName, createGitHelpers, parseFiles, parsePatches, FILES_SCHEMA, PATCHES_SCHEMA, MAX_FILES, MAX_CONTENT } from "./git.mjs";
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
@@ -50,6 +50,7 @@ async function checksNote(gh, base, sha, signal) {
 
 export function collabTools(ctx) {
   const { gh, target } = ctx;
+  const { refPath, head, guard, writeCommit, resolvePatches } = createGitHelpers(ctx);
   const tools = [];
 
   tools.push({
@@ -218,6 +219,211 @@ export function collabTools(ctx) {
         throw e;
       }
       return merged + (await checksNote(gh, base, body.sha, signal));
+    },
+  });
+
+  tools.push({
+    name: "ship_pull_request",
+    title: "Ship a pull request",
+    description:
+      "Commits files and/or targeted patches to a feature branch, opens or updates its pull request into base (default: the default branch), " +
+      "and optionally merges it pinned to the committed SHA and deletes the feature branch in one call. " +
+      "delete_branch defaults to true when merge_method is set (pass delete_branch: false for a long-lived branch, as deleting a branch also closes pull requests based on it). " +
+      `Refused on the default branch and protected branches; merging requires "merge" scope. ${ACT}`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: OWNER,
+        repo: REPO,
+        branch: { type: "string", description: "Feature branch to commit to, such as fix/login-error. Refused on the default branch and protected branches." },
+        message: { type: "string", description: "Commit message." },
+        files: FILES_SCHEMA,
+        patches: PATCHES_SCHEMA,
+        create_from: { type: "string", description: "If the branch does not exist: the branch, tag or SHA to create it from. Empty: the default branch." },
+        expected_head_sha: { type: "string", description: "Optional. The SHA that you expect at the tip of the branch. If the branch is somewhere else, nothing is written." },
+        title: { type: "string", description: "Pull request title. Defaults to the first line of message when opening a new pull request." },
+        body: { type: "string", description: "Pull request description, in Markdown." },
+        base: { type: "string", description: "The branch to merge into. Default: the default branch." },
+        draft: { type: "boolean", description: "For a new pull request: true opens it as a draft." },
+        merge_method: { type: "string", enum: ["merge", "squash", "rebase"], description: 'Optional. Merge the pull request pinned to the committed SHA (requires "merge" scope).' },
+        delete_branch: { type: "boolean", description: "Delete the feature branch after a successful merge. Defaults to true when merge_method is set." },
+      },
+      required: ["owner", "repo", "branch", "message"],
+    },
+    annotations: WRITE,
+    write: true,
+    async run(args, { signal, scope }) {
+      const { base, owner, repo } = target(args);
+      const branch = branchName(args, "branch");
+      const message = str(args, "message", { required: true, max: 20_000 });
+      const expected = str(args, "expected_head_sha", { max: 40 });
+      const createFrom = str(args, "create_from", { max: 250 });
+      const title = str(args, "title", { max: 256 });
+      const body = str(args, "body", { max: 60_000 });
+      const into = branchName(args, "base", { required: false });
+      const draft = bool(args, "draft");
+      const mergeMethod =
+        args.merge_method === undefined || args.merge_method === null || args.merge_method === ""
+          ? undefined
+          : oneOf(args, "merge_method", ["merge", "squash", "rebase"]);
+      const deleteBranch =
+        args.delete_branch === undefined || args.delete_branch === null ? Boolean(mergeMethod) : bool(args, "delete_branch");
+
+      if (mergeMethod && scope !== "merge") {
+        throw new ToolError(`This connection has "${String(scope)}" scope and cannot merge with ship_pull_request (requires "merge").`);
+      }
+      if (deleteBranch && !mergeMethod) {
+        throw new ToolError('"delete_branch" requires "merge_method" (cannot delete an unmerged branch).');
+      }
+      if (draft && mergeMethod) {
+        throw new ToolError('Cannot set both "draft": true and "merge_method".');
+      }
+
+      const hasFiles = args.files !== undefined && args.files !== null;
+      const hasPatches = args.patches !== undefined && args.patches !== null;
+      if (!hasFiles && !hasPatches) {
+        throw new ToolError('Give "files" and/or "patches" to commit.');
+      }
+      const directFiles = hasFiles ? parseFiles(args.files) : [];
+      const patches = hasPatches ? parsePatches(args.patches) : [];
+      const directPaths = new Set(directFiles.map((f) => f.path));
+      for (const p of patches) {
+        if (directPaths.has(p.path)) {
+          throw new ToolError(`${p.path} cannot be in both "files" and "patches"`);
+        }
+      }
+
+      guard(branch, "ship_pull_request");
+      const info = await gh.get(base, { signal });
+      if (info.default_branch === branch) {
+        throw new ToolError(`${branch} is the default branch of the repository: ship_pull_request requires a feature branch.`);
+      }
+      const targetBase = into ?? info.default_branch;
+      if (branch === targetBase) {
+        throw new ToolError(`Cannot open a pull request from ${branch} into itself.`);
+      }
+      if (into && into !== info.default_branch) {
+        const baseTip = await head(base, targetBase, signal);
+        if (!baseTip || baseTip.empty) {
+          throw new ToolError(`Base branch ${targetBase} does not exist. Nothing was written.`);
+        }
+      }
+
+      let commitFiles = [...directFiles];
+      let commitExpected = expected;
+      if (patches.length > 0) {
+        const resolved = await resolvePatches({ base, branch, patches, createFrom, expected, signal });
+        commitFiles = [...commitFiles, ...resolved.files];
+        commitExpected = resolved.expected;
+      }
+      if (commitFiles.length > MAX_FILES) {
+        throw new ToolError(`Combined "files" and "patches" touch more than ${MAX_FILES} files in one commit.`);
+      }
+      const totalSize = commitFiles.reduce((sum, f) => sum + (f.delete ? 0 : f.content.length), 0);
+      if (totalSize > MAX_CONTENT) {
+        throw new ToolError(`The files hold more than ${MAX_CONTENT / 1024 / 1024} MB. Commit them in parts.`);
+      }
+
+      const commit = await writeCommit({
+        base,
+        owner,
+        repo,
+        branch,
+        message,
+        files: commitFiles,
+        createFrom,
+        expected: commitExpected,
+        signal,
+      });
+
+      let pr;
+      let prLine;
+      let lines;
+      try {
+        const existing = await gh.get(`${base}/pulls`, {
+          query: { state: "open", head: `${owner}:${branch}`, base: targetBase, per_page: 10 },
+          signal,
+        });
+        if (Array.isArray(existing) && existing.length > 0) {
+          const current = existing[0];
+          const patch = {};
+          if (title !== undefined) patch.title = title;
+          if (body !== undefined) patch.body = body;
+          if (Object.keys(patch).length > 0) {
+            pr = (await gh.request("PATCH", `${base}/pulls/${current.number}`, { body: patch, signal })).data;
+            prLine = `Updated pull request #${pr.number} (${pr.state}): ${pr.title}\n${pr.html_url}`;
+          } else {
+            pr = current;
+            prLine = `Using open pull request #${pr.number}: ${branch} -> ${targetBase}\n${pr.html_url}`;
+          }
+        } else {
+          const prTitle = title ?? message.trim().split("\n")[0].trim().slice(0, 256);
+          pr = (await gh.request("POST", `${base}/pulls`, { body: { title: prTitle, body, head: branch, base: targetBase, draft }, signal })).data;
+          prLine = `Opened pull request #${pr.number}: ${branch} -> ${targetBase}${pr.draft ? " (draft)" : ""}\n${pr.html_url}`;
+        }
+
+        lines = [commit.text, prLine];
+
+        if (mergeMethod) {
+          const r = (await gh.request("PUT", `${base}/pulls/${pr.number}/merge`, { body: { merge_method: mergeMethod, sha: commit.sha }, signal })).data;
+          const merged = `Merged pull request #${pr.number} with ${mergeMethod}: ${r.sha}. ${r.message ?? ""}`.trim();
+          lines.push(merged + (await checksNote(gh, base, commit.sha, signal)));
+        }
+      } catch (e) {
+        const ctxMsg = pr
+          ? `Committed ${commit.sha} to ${branch} and prepared pull request #${pr.number} (${pr.html_url})`
+          : `Committed ${commit.sha} to ${branch}`;
+        if (pr && e.status === 405) {
+          throw new ToolError(`${ctxMsg}, but GitHub did not merge #${pr.number}: ${e.message}. Check get_pull_request for conflicts, failed checks or required reviews.`);
+        }
+        if (pr && e.status === 409) {
+          throw new ToolError(`${ctxMsg}, but the head of #${pr.number} is not ${commit.sha}: the branch changed. Read the pull request again.`);
+        }
+        const step = pr ? `merging pull request #${pr.number}` : "opening or updating the pull request";
+        throw new ToolError(`${ctxMsg}, but ${step} failed: ${e?.message ?? e}`);
+      }
+
+      if (mergeMethod && deleteBranch) {
+        guard(branch, "a delete");
+        if (info.default_branch === branch) {
+          throw new ToolError(`${branch} is the default branch of the repository. It cannot be deleted.`);
+        }
+        let currentHead;
+        let headReadError;
+        try {
+          currentHead = await head(base, branch, signal);
+        } catch (e) {
+          headReadError = e;
+        }
+        if (headReadError) {
+          lines.push(`Skipped deleting branch ${branch} (could not verify head; the branch may still exist): ${headReadError?.message ?? headReadError}`);
+        } else if (currentHead === null) {
+          lines.push(`Branch ${branch} was already deleted.`);
+        } else if (currentHead !== commit.sha) {
+          lines.push(`Skipped deleting branch ${branch}: its head moved to ${currentHead} (expected ${commit.sha}).`);
+        } else {
+          try {
+            await gh.request("DELETE", refPath(base, branch), { signal });
+            lines.push(`Deleted the branch ${branch}. It was at ${commit.sha}. To undo: create_branch with branch "${branch}" and from_ref "${commit.sha}".`);
+          } catch (e) {
+            let alreadyGone = /reference does not exist/i.test(e?.message ?? "");
+            if (!alreadyGone && (e.status === 404 || e.status === 422)) {
+              try {
+                alreadyGone = (await head(base, branch, signal)) === null;
+              } catch {
+                // Keep alreadyGone false so we surface the DELETE error.
+              }
+            }
+            if (alreadyGone) {
+              lines.push(`Branch ${branch} was already deleted.`);
+            } else {
+              lines.push(`Could not delete branch ${branch} (the branch still exists): ${e?.message ?? e}`);
+            }
+          }
+        }
+      }
+
+      return lines.join("\n");
     },
   });
 
