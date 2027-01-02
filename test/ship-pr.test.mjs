@@ -13,10 +13,12 @@ const json = (body, status = 200) => ({ status, body });
 const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
 
 function base(extra = {}) {
+  const heads = { main: TIP, "feature/x": TIP };
   return {
     [`GET ${R}`]: json({ full_name: "alice/app", default_branch: "main" }),
-    [`GET ${R}/git/ref/heads/main`]: json({ object: { sha: TIP } }),
-    [`GET ${R}/git/ref/heads/feature/x`]: json({ object: { sha: TIP } }),
+    [`GET ${R}/git/ref/heads/main`]: () => (heads.main ? json({ object: { sha: heads.main } }) : json({ message: "Not Found" }, 404)),
+    [`GET ${R}/git/ref/heads/feature/x`]: () => (heads["feature/x"] ? json({ object: { sha: heads["feature/x"] } }) : json({ message: "Not Found" }, 404)),
+    [`GET ${R}/git/ref/heads/feature/new`]: () => (heads["feature/new"] ? json({ object: { sha: heads["feature/new"] } }) : json({ message: "Not Found" }, 404)),
     [`GET ${R}/commits/main`]: json({ sha: TIP, commit: { tree: { sha: TREE } } }),
     [`GET ${R}/git/commits/${TIP}`]: json({ sha: TIP, tree: { sha: TREE } }),
     [`GET ${R}/git/trees/${TREE}`]: json({
@@ -28,8 +30,19 @@ function base(extra = {}) {
     }),
     [`POST ${R}/git/trees`]: json({ sha: "n".repeat(40) }, 201),
     [`POST ${R}/git/commits`]: json({ sha: COMMIT, html_url: `https://github.com/alice/app/commit/${COMMIT}` }, 201),
-    [`PATCH ${R}/git/refs/heads/feature/x`]: json({ object: { sha: COMMIT } }),
-    [`POST ${R}/git/refs`]: json({ ref: "refs/heads/feature/new", object: { sha: TIP } }, 201),
+    [`PATCH ${R}/git/refs/heads/feature/x`]: (_u, init) => {
+      heads["feature/x"] = JSON.parse(init.body).sha;
+      return json({ object: { sha: heads["feature/x"] } });
+    },
+    [`PATCH ${R}/git/refs/heads/feature/new`]: (_u, init) => {
+      heads["feature/new"] = JSON.parse(init.body).sha;
+      return json({ object: { sha: heads["feature/new"] } });
+    },
+    [`POST ${R}/git/refs`]: (_u, init) => {
+      const b = JSON.parse(init.body);
+      heads[b.ref.replace(/^refs\/heads\//, "")] = b.sha;
+      return json({ ref: b.ref, object: { sha: b.sha } }, 201);
+    },
     [`GET ${R}/pulls`]: json([]),
     [`POST ${R}/pulls`]: json({ number: 15, draft: false, html_url: "https://github.com/alice/app/pull/15", title: "Ship it" }, 201),
     [`PUT ${R}/pulls/15/merge`]: json({ sha: MERGE_SHA, merged: true, message: "Pull Request successfully merged" }),
@@ -50,7 +63,7 @@ function setup(routes, extra) {
   return { server, call, gh, bodyOf, writes };
 }
 
-test("ship_pull_request exposes expected annotations and is removed in READ_ONLY mode", async () => {
+test("ship_pull_request exposes expected annotations, delete_branch default warning, and is removed in READ_ONLY mode", async () => {
   const { server } = createApp({ config: config(), fetch: fakeGitHub({}).fetch });
   const { tools } = (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result;
   const tool = tools.find((t) => t.name === "ship_pull_request");
@@ -61,6 +74,7 @@ test("ship_pull_request exposes expected annotations and is removed in READ_ONLY
     idempotentHint: false,
     openWorldHint: true,
   });
+  assert.match(tool.description, /delete_branch defaults to true when merge_method is set/i);
 
   const ro = createApp({ config: config({ readOnly: true }), fetch: fakeGitHub({}).fetch }).server;
   const roTools = (await ro.handle({ jsonrpc: "2.0", id: 2, method: "tools/list" })).result.tools;
@@ -70,7 +84,6 @@ test("ship_pull_request exposes expected annotations and is removed in READ_ONLY
 test("ship_pull_request commits files, opens PR, merges pinned to commit SHA with checksNote, and deletes branch", async () => {
   const { call, bodyOf, writes } = setup(
     base({
-      [`PATCH ${R}/git/refs/heads/feature/new`]: json({ object: { sha: COMMIT } }),
       [`DELETE ${R}/git/refs/heads/feature/new`]: { status: 204 },
       [`GET ${R}/commits/${COMMIT}/check-runs`]: json({
         total_count: 2,
@@ -109,11 +122,14 @@ test("ship_pull_request commits files, opens PR, merges pinned to commit SHA wit
 
 test("ship_pull_request patches files via verified GraphQL commit, merges pinned to OID, and deletes branch", async () => {
   let graphqlInput = null;
+  let headSha = TIP;
   const { call, bodyOf, writes } = setup(
     base({
+      [`GET ${R}/git/ref/heads/feature/x`]: () => json({ object: { sha: headSha } }),
       [`GET ${R}/contents/src/a.txt`]: json({ type: "file", encoding: "base64", content: b64("hello world\n") }),
       "POST /graphql": (_u, init) => {
         graphqlInput = JSON.parse(init.body).variables.input;
+        headSha = COMMIT;
         return json({
           data: {
             createCommitOnBranch: {
@@ -359,4 +375,123 @@ test("ship_pull_request surfaces merge failure with commit and PR context withou
   assert.match(r.content[0].text, /#15/);
   assert.match(r.content[0].text, /not mergeable/);
   assert.ok(!writes().some((k) => k.startsWith("DELETE ")));
+});
+
+test("ship_pull_request reports 422 rule violation on branch DELETE as still existing, not already deleted", async () => {
+  const { call } = setup(
+    base({
+      [`DELETE ${R}/git/refs/heads/feature/x`]: json({ message: "Repository rule violations found: Cannot delete this branch" }, 422),
+    }),
+  );
+
+  const r = await call({
+    branch: "feature/x",
+    message: "feat: ruleset blocks delete",
+    files: [{ path: "README.md", content: "done\n" }],
+    title: "Ruleset",
+    merge_method: "squash",
+  });
+
+  assert.equal(r.isError, false, r.content[0].text);
+  assert.match(r.content[0].text, /Merged pull request #15 with squash/);
+  assert.doesNotMatch(r.content[0].text, /already deleted/i);
+  assert.match(r.content[0].text, /Repository rule violations found/i);
+  assert.match(r.content[0].text, /still exists/i);
+});
+
+test("ship_pull_request skips branch DELETE when head moved after commit", async () => {
+  let getCount = 0;
+  const { call, writes } = setup(
+    base({
+      [`GET ${R}/git/ref/heads/feature/x`]: () => {
+        getCount += 1;
+        // First read is before commit (TIP); second read is before delete (moved to a newer SHA).
+        return json({ object: { sha: getCount === 1 ? TIP : "d".repeat(40) } });
+      },
+    }),
+  );
+
+  const r = await call({
+    branch: "feature/x",
+    message: "feat: concurrent push",
+    files: [{ path: "README.md", content: "done\n" }],
+    title: "Concurrent push",
+    merge_method: "squash",
+  });
+
+  assert.equal(r.isError, false, r.content[0].text);
+  assert.match(r.content[0].text, /Merged pull request #15 with squash/);
+  assert.match(r.content[0].text, /skipped deleting|not deleted/i);
+  assert.match(r.content[0].text, /ddddddd/);
+  assert.ok(!writes().includes(`DELETE ${R}/git/refs/heads/feature/x`));
+});
+
+test("ship_pull_request preserves commit SHA, branch, and PR URL on post-commit failures", async () => {
+  // 1. POST /pulls 422
+  const p422 = setup(
+    base({
+      [`POST ${R}/pulls`]: json({ message: "Validation Failed: No commits between main and feature/x" }, 422),
+    }),
+  );
+  const rPr = await p422.call({
+    branch: "feature/x",
+    message: "feat: pr fails",
+    files: [{ path: "README.md", content: "x\n" }],
+    title: "PR fails",
+  });
+  assert.equal(rPr.isError, true);
+  assert.match(rPr.content[0].text, new RegExp(COMMIT));
+  assert.match(rPr.content[0].text, /feature\/x/);
+  assert.match(rPr.content[0].text, /Validation Failed/);
+
+  // 2. GET /pulls 500
+  const p500 = setup(
+    base({
+      [`GET ${R}/pulls`]: json({ message: "Internal Server Error" }, 500),
+    }),
+  );
+  const rList = await p500.call({
+    branch: "feature/x",
+    message: "feat: list fails",
+    files: [{ path: "README.md", content: "x\n" }],
+    title: "List fails",
+  });
+  assert.equal(rList.isError, true);
+  assert.match(rList.content[0].text, new RegExp(COMMIT));
+  assert.match(rList.content[0].text, /feature\/x/);
+
+  // 3. PUT /merge 403
+  const m403 = setup(
+    base({
+      [`PUT ${R}/pulls/15/merge`]: json({ message: "Resource not accessible by integration" }, 403),
+    }),
+  );
+  const rMerge = await m403.call({
+    branch: "feature/x",
+    message: "feat: merge 403",
+    files: [{ path: "README.md", content: "x\n" }],
+    title: "Merge 403",
+    merge_method: "squash",
+  });
+  assert.equal(rMerge.isError, true);
+  assert.match(rMerge.content[0].text, new RegExp(COMMIT));
+  assert.match(rMerge.content[0].text, /feature\/x/);
+  assert.match(rMerge.content[0].text, /https:\/\/github\.com\/alice\/app\/pull\/15/);
+  assert.match(rMerge.content[0].text, /Resource not accessible/);
+});
+
+test("ship_pull_request refuses a non-existent base branch before committing", async () => {
+  const { call, writes } = setup(base());
+
+  const r = await call({
+    branch: "feature/x",
+    base: "does-not-exist",
+    message: "feat: bad base",
+    files: [{ path: "README.md", content: "x\n" }],
+    title: "Bad base",
+  });
+
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /does-not-exist/);
+  assert.deepEqual(writes(), []);
 });
